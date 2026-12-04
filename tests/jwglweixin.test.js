@@ -244,3 +244,38 @@ test('buildWeekIndex：周次补齐到 topInfo.maxWeek（学期末），不只�
   assert.deepEqual(weeks.get(6).courses, [], '学期末的空周也要有对象')
   assert.deepEqual(weeks.get(6).weeks, [1, 2, 3, 4, 5, 6])
 })
+
+// ── 2026-12-04 对抗加固轮 ────────────────────────────────────────────────────
+
+test('fetchTimetableWeixin：维护期 503 + 普通错误体报 502，不误删有效会话', async (t) => {
+  // 5xx + JSON 是 token 失效的一种真实表现（500 + {msg:"token失效"}），但不能
+  // 把所有带 JSON 的 5xx 一律判成认证失效——维护期 503 + 通用错误体也长这样。
+  // 误判 401 会触发 deleteSessionIfUnchanged 删掉完全有效的会话，强制重登。
+  __clearSemesterCache()
+  t.mock.method(globalThis, 'fetch', async () => json({ code: 0, msg: '系统维护中，请稍后重试' }, 503))
+  await assert.rejects(
+    () => fetchTimetableWeixin({ token: 'valid-token' }),
+    (error) => error.status === 502 && error.stage === 'jwglweixin-timetable',
+    '维护期 503 应报 502（上游故障），不是 401（token 失效）',
+  )
+})
+
+test('fetchTimetableWeixin：500 + token 失效消息仍报 401（回归保护）', async (t) => {
+  // 真实形态（实测 2026-10-24）：HTTP 500 + {code:0, msg:"token失效"}——
+  // 收紧 5xx 判定后这条路径必须仍然是 401，不能漏判
+  __clearSemesterCache()
+  t.mock.method(globalThis, 'fetch', async () => json({ code: 0, msg: 'token失效' }, 500))
+  await assert.rejects(
+    () => fetchTimetableWeixin({ token: 'bad' }),
+    (error) => error.status === 401 && error.stage === 'jwglweixin-auth',
+  )
+})
+
+test('fetchTimetableWeixin：502 网关超时（无 JSON 体）报 502', async (t) => {
+  __clearSemesterCache()
+  t.mock.method(globalThis, 'fetch', async () => new Response('Bad Gateway', { status: 502 }))
+  await assert.rejects(
+    () => fetchTimetableWeixin({ token: 'tk' }),
+    (error) => error.status === 502,
+  )
+})

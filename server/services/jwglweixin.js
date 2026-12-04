@@ -332,11 +332,12 @@ async function requestCurriculum(token, week, fetchImpl) {
     throw new ApiError(502, { stage: 'jwglweixin-timetable', msg: '连不上移动教务，请稍后重试' })
   }
 
-  // token 失效在移动教务侧有多种表现（HTTP 500 + JSON、code!=1）。
-  // 真实过期 token 实测（2026-10-24）：HTTP 200 + {code:401, Msg:"非法访问：/student/curriculum"}——
-  // code 本身就是 401，不能只认 Msg 关键词
+  // token 失效在移动教务侧有多种表现（HTTP 500 + JSON + token关键词、code:401）。
+  // 真实过期 token 实测（2026-10-24）：HTTP 200 + {code:401, Msg:"非法访问：/student/curriculum"}，
+  // 以及 HTTP 500 + {code:0, msg:"token失效"}。
+  // 只认"payload 明确指向认证失败"，不能把所有带 JSON 的 5xx 一律判成 token 失效——
+  // 维护期 503 + 通用错误体也是 5xx+JSON，误判 401 会删有效会话、强制重登。
   if (response.status === 401
-    || (response.status >= 500 && payload)
     || (payload && !codeIsSuccess(payload) && (Number(payload?.code) === 401 || /token|登录|认证|非法访问/i.test(String(payload?.Msg || payload?.msg || ''))))) {
     throw new ApiError(401, { stage: 'jwglweixin-auth', msg: '移动教务登录已过期，请重新登录' })
   }

@@ -223,3 +223,33 @@ test('POST /api/ucloud/assignments：拉取成功即滑动续期（正常使用�
   const stored = await store.get('uc')
   assert.ok(Math.abs(stored.expiresAt - (now + 7 * 86400000)) < 60_000, '作业拉取成功应把会话滑到 7 天后')
 })
+
+// ── 2026-12-04 fetchImpl 注入路径回归 ────────────────────────────────────────
+
+test('listAssignments：自定义 fetchImpl 实际被调用（注入路径有效）', async () => {
+  // requestJson 若始终走 globalThis.fetch，这里传的 fetchImpl 被忽略，
+  // 全局 fetch 在没有 mock 的情况下会抛网络错误而不是走到 assert.ok
+  let customCalled = false
+  const customFetch = async () => {
+    customCalled = true
+    return new Response(JSON.stringify({ code: 200, success: true, data: { records: [] } }),
+      { headers: { 'Content-Type': 'application/json' } })
+  }
+  const records = await listAssignments({ token: 'tk', fetchImpl: customFetch })
+  assert.ok(customCalled, 'fetchImpl 参数应被实际调用，不是全局 fetch')
+  assert.deepEqual(records, [])
+})
+
+test('getAssignmentDetail：自定义 fetchImpl 实际被调用', async () => {
+  let customCalled = false
+  const customFetch = async () => {
+    customCalled = true
+    return new Response(JSON.stringify({
+      code: 200, success: true,
+      data: { assignmentContent: 'x', assignmentResource: [] },
+    }), { headers: { 'Content-Type': 'application/json' } })
+  }
+  const detail = await getAssignmentDetail({ token: 'tk', assignmentId: 'a1', fetchImpl: customFetch })
+  assert.ok(customCalled, 'fetchImpl 参数应被实际调用')
+  assert.equal(detail.content, 'x')
+})

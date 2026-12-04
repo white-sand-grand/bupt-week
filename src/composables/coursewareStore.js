@@ -20,10 +20,6 @@ const trees = ref({}) // siteId -> { state, rows, error }
 // 并发/换号守卫：登出或换号后迟到的响应不得写回（同 classes store 的 revision 模式）。
 let revision = 0
 
-function toArray(value) {
-  return Array.isArray(value) ? value : []
-}
-
 async function loadCourses() {
   if (!auth.ucloudReady.value || coursesState.value === 'loading') return
   const mine = ++revision

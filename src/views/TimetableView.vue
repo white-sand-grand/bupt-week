@@ -318,7 +318,7 @@ watch(() => props.ready, startSync)
               >
                 <span
                   v-for="course in groupAt(dayIndex, period.number)?.courses ?? []"
-                  :key="course.name + course.start"
+                  :key="`${course.name}|${course.start}|${course.end}`"
                   class="course-item"
                   :class="courseColor(course.name)"
                   :title="courseTooltip(course)"

@@ -117,7 +117,7 @@ export class ClassRecords {
 
   async join(input, dryRun = false) {
     const code = text(input.code).toUpperCase()
-    if (!/^(?:[2-9A-HJ-NP-Z]{8}|[2-9A-HJ-NP-Z]{10})$/.test(code)) throw inputError('班级号是 10 位字母数字（不含 0/O/1/I/L）')
+    if (!/^(?:[2-9A-HJ-NP-Z]{8}|[2-9A-HJ-NP-Z]{10})$/.test(code)) throw inputError('班级号是 8 或 10 位字母数字（不含 0/O/1/I/L）')
     const index = await this.store.get(`code:${code}`)
     if (!index?.classId) throw new ApiError(404, { stage: 'class-not-found', code: 'RESOURCE_NOT_FOUND', msg: '没有这个班级号，请核对后再试' })
     const record = await this.load(index.classId, false)

@@ -90,7 +90,8 @@ async function submitAssignment() {
 
 // ── 删除 / 解散 / 复制班级号 ────────────────────────────────────────────────
 const deleting = ref('')
-const deleteError = ref('')
+const dissolveError = ref('')
+const removeError = ref('')
 const copied = ref(false)
 const passwordCopied = ref(false)
 const passwordOpen = ref(false)
@@ -113,22 +114,22 @@ async function dissolveSelected() {
   }
   dissolveArm.value = false
   clearTimeout(dissolveTimer)
-  deleteError.value = ''
+  dissolveError.value = ''
   try {
     await classesStore.dissolve(classId)
   } catch (caught) {
-    deleteError.value = caught.message || '解散失败，请稍后重试'
+    dissolveError.value = caught.message || '解散失败，请稍后重试'
   }
 }
 
 async function removeAssignment(assignment) {
   if (!classesStore.selectedId.value || deleting.value) return
   deleting.value = assignment.id
-  deleteError.value = ''
+  removeError.value = ''
   try {
     await classesStore.removeAssignment(classesStore.selectedId.value, assignment.id)
   } catch (caught) {
-    deleteError.value = friendlyError(caught)
+    removeError.value = friendlyError(caught)
   } finally {
     deleting.value = ''
   }
@@ -336,9 +337,7 @@ watch(() => classesStore.selectedId.value, () => {
           旧密码无法恢复，请设置一个新的加入密码。
         </p>
       </div>
-      <p v-if="deleteError" class="form-error">{{ deleteError }}</p>
-
-      <!-- 加入一个班之后还可以继续加入/创建：折叠面板常驻 -->
+      <p v-if="dissolveError" class="form-error">{{ dissolveError }}</p>
       <div class="entry">
         <button class="entry-toggle" type="button" @click="moreOpen = !moreOpen">
           {{ moreOpen ? '收起' : '加入或创建班级' }}
@@ -437,7 +436,7 @@ watch(() => classesStore.selectedId.value, () => {
             >{{ deleting === assignment.id ? '删除中…' : '删除' }}</button>
           </div>
         </article>
-        <p v-if="deleteError" class="form-error">{{ deleteError }}</p>
+        <p v-if="removeError" class="form-error">{{ removeError }}</p>
       </section>
 
       <p class="note">

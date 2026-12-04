@@ -21,11 +21,11 @@ function authHeaders(token) {
   }
 }
 
-async function requestJson(url, options, { stage, what }) {
+async function requestJson(url, options, { stage, what }, fetchImpl = fetch) {
   let response
   let body
   try {
-    response = await fetch(url, options)
+    response = await fetchImpl(url, options)
     body = await response.json().catch(() => null)
     if (response.status === 401) {
       // access_token 约 2 小时过期。这里报 401 让前端引导重新登录，
@@ -63,6 +63,7 @@ export async function listAssignments({ token, fetchImpl = fetch }) {
       body: JSON.stringify({ current: 1, size: 100 }),
     },
     { stage: 'ucloud-assignments', what: '获取作业列表' },
+    fetchImpl,
   )
 
   const records = Array.isArray(body?.data?.records) ? body.data.records : []
@@ -79,6 +80,7 @@ export async function listCourses({ token, userId, fetchImpl = fetch }) {
       + '&siteRoleCode=2&current=1&size=9999',
     { headers: authHeaders(token) },
     { stage: 'ucloud-assignments', what: '获取课程列表' },
+    fetchImpl,
   )
   const records = Array.isArray(body?.data?.records) ? body.data.records : []
   return records
@@ -129,6 +131,7 @@ export async function listAssignmentsWithCourses({ token, userId, fetchImpl = fe
           body: JSON.stringify({ current: 1, size: 100, siteId: course.id }),
         },
         { stage: 'ucloud-assignments', what: '获取课程作业' },
+        fetchImpl,
       ).then((body) => ({
         course,
         items: Array.isArray(body?.data?.records) ? body.data.records : [],
@@ -169,6 +172,7 @@ export async function getAssignmentDetail({ token, assignmentId, fetchImpl = fet
     `${API_ORIGIN}/ykt-site/work/detail?assignmentId=${encodeURIComponent(assignmentId)}`,
     { headers: authHeaders(token) },
     { stage: 'ucloud-assignments', what: '获取作业详情' },
+    fetchImpl,
   )
 
   const data = body?.data || {}

@@ -43,39 +43,29 @@ async function submit() {
       学号密码登录时也会尝试连接 BYR Docs，方便在本站下载资料。
     </p>
 
-    <div v-if="auth.loggedIn.value" class="logged-in">
-      <p class="who">
-        {{ auth.realName.value || auth.username.value }}
-        <span class="muted">（{{ auth.username.value }}）</span>
-      </p>
-      <button class="button-secondary" type="button" @click="auth.signOut()">退出登录</button>
-    </div>
+    <p v-if="error" class="notice error" role="alert">{{ error }}</p>
 
-    <template v-else>
-      <p v-if="error" class="notice error" role="alert">{{ error }}</p>
+    <!-- 微信里优先走企业微信自动识别，省掉输密码 -->
+    <a v-if="inWechat" class="button-primary wecom" :href="wecomStartUrl">企业微信登录</a>
 
-      <!-- 微信里优先走企业微信自动识别，省掉输密码 -->
-      <a v-if="inWechat" class="button-primary wecom" :href="wecomStartUrl">企业微信登录</a>
+    <form class="login-form" @submit.prevent="submit">
+      <label>
+        <span>学号</span>
+        <input v-model.trim="username" type="text" autocomplete="username" :disabled="busy" required />
+      </label>
+      <label>
+        <span>密码</span>
+        <input v-model="password" type="password" autocomplete="current-password" :disabled="busy" required />
+      </label>
 
-      <form class="login-form" @submit.prevent="submit">
-        <label>
-          <span>学号</span>
-          <input v-model.trim="username" type="text" autocomplete="username" :disabled="busy" required />
-        </label>
-        <label>
-          <span>密码</span>
-          <input v-model="password" type="password" autocomplete="current-password" :disabled="busy" required />
-        </label>
+      <button class="button-primary" type="submit" :disabled="busy">
+        {{ busy ? '登录中…' : '登录' }}
+      </button>
+    </form>
 
-        <button class="button-primary" type="submit" :disabled="busy">
-          {{ busy ? '登录中…' : '登录' }}
-        </button>
-      </form>
-
-      <p v-if="inWechat" class="hint hint-small">
-        在微信里通常会自动识别企业微信身份；识别不了再用上面的按钮手动登录。
-      </p>
-    </template>
+    <p v-if="inWechat" class="hint hint-small">
+      在微信里通常会自动识别企业微信身份；识别不了再用上面的按钮手动登录。
+    </p>
   </section>
 </template>
 
