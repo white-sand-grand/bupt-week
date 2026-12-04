@@ -5,6 +5,9 @@ import { FileBusinessStore, FileSessionStore } from '../storage/file.js'
 const port = Number(process.env.PORT || 8787)
 // 默认只绑回环。会话里存着上游 Cookie 和 token，不要暴露到局域网。
 const hostname = process.env.HOST || '127.0.0.1'
+// 部署在自控反向代理（nginx）后面时置 1：限流来源改用代理覆写的 X-Real-IP。
+// 只能在「本机反代」场景开——直接对外时这个头客户端可以随便写。
+const trustProxy = process.env.TRUST_PROXY === '1'
 
 const allowedOrigins = String(process.env.CORS_ORIGINS || '')
   .split(',')
@@ -31,6 +34,14 @@ serve({
   // incoming.socket.remoteAddress；直接部署按连接来源隔离。
   fetch: (request, ...rest) => {
     request.headers.delete('CF-Connecting-IP')
+    if (trustProxy) {
+      // nginx 每次都会覆写 X-Real-IP（不能用客户端自带值）。把可信来源放进
+      // env.clientIp，限流器按真实客户端分桶，而不是所有请求共享 127.0.0.1。
+      const clientIp = request.headers.get('x-real-ip')
+      if (clientIp && rest[0]) {
+        return app.fetch(request, { ...rest[0], clientIp }, ...rest.slice(1))
+      }
+    }
     return app.fetch(request, ...rest)
   },
   hostname,

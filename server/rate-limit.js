@@ -4,9 +4,14 @@ const WINDOW_MS = 10 * 60_000
 const MAX_FAILURES = 10
 
 function sourceIp(c) {
-  // Node 用适配器提供的连接地址；Workers 用 Cloudflare 覆写的来源头。
-  // 转发头在 Node 可由客户端伪造，不能用于覆盖真实连接地址。
-  return c.env?.incoming?.socket?.remoteAddress || c.req.header('CF-Connecting-IP') || 'local'
+  // 自控反向代理（nginx）场景：Node 入口在 TRUST_PROXY=1 时把代理覆写的
+  // X-Real-IP 放进 env.clientIp（见 entries/node.js）。转发头本身在 Node
+  // 可被客户端伪造，不能直接信——只信入口注入的值。Workers 没有 clientIp，
+  // 继续用 Cloudflare 覆写的来源头。
+  return c.env?.clientIp
+    || c.env?.incoming?.socket?.remoteAddress
+    || c.req.header('CF-Connecting-IP')
+    || 'local'
 }
 
 /**

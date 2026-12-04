@@ -7,6 +7,40 @@ https://<user>.github.io/<repo>/          ← GitHub Pages（Vite 构建产物�
 https://bupt-week.<subdomain>.workers.dev ← Cloudflare Workers（Hono）
 ```
 
+## 0. 当前生产形态：自托管 + Cloudflare Tunnel（2026-12 起）
+
+线上实际部署为**前后端同源自托管**（`*.workers.dev` 在国内不可达）：
+
+```
+https://<你的域名>/          ← 反向代理静态托管 dist/
+https://<你的域名>/api/**    ← 反向代理 → Node（只监听回环）
+https://<你的域名>/file/**   ← 课件/附件流式代理
+```
+
+- 进程：Node 单实例（systemd 单元，专用低权限用户），只监听 `127.0.0.1`；
+  用 `WorkingDirectory` 把 `.sessions.local.d/`（会话）和 `.business.local.d/`
+  （班级/Agent 单快照）固定在数据目录，代码升级不碰数据
+- 数据权限：目录 0700、记录 0600；内容含学校会话 token 与班级数据，
+  备份必须加密或仅 root 可读
+- 反代：透传 `Host $host`、`X-Forwarded-Proto`、`X-Real-IP $remote_addr`；
+  隧道回环来源固定 https，局域网直连按 `$scheme`；真实 IP 头只信任回环来源写入的值
+- 对外：独立 Cloudflare Tunnel（本地 ingress 文件），**不要复用 dashboard 远程托管的
+  共享隧道**——那种隧道的本地 config.yml ingress 会被远程配置覆盖
+- 环境变量：`HOST=127.0.0.1`、`TRUST_PROXY=1`、`CORS_ORIGINS`（含公网与局域网来源）、
+  `FRONTEND_URL`；可选 `NODE_OPTIONS=--dns-result-order=ipv4first`
+- 前端构建：**不设 `VITE_BACKEND_URL`**（同源相对路径，CSP `connect-src 'self'`）
+- 更新：`sh scripts/deploy-server.sh`（需设置 `DEPLOY_HOST`；本地测试 + 构建 + tar 上传 +
+  `npm ci --omit=dev` + 重启）
+- 限流：Node 入口 `TRUST_PROXY=1` 时用反代覆写的 `X-Real-IP` 分桶（否则所有公网
+  用户共享 127.0.0.1，10 次错密码全站锁 10 分钟）；反代层另做兜底限速
+- 局域网直连（可选）：反代额外监听内网地址的端口，`CORS_ORIGINS` 加入该来源。
+  注意这是 **HTTP 明文**，只适合可信内网；企业微信登录依赖 Secure cookie，
+  只能在 https 公网域名下用
+- 发行版差异：某些系统（如带 SELinux 的发行版）对反代可监听端口有白名单，
+  换端口要同步调整，否则 `bind() Permission denied`
+
+Workers / Pages 部署方式仍保留为备用（见下文），但 `*.workers.dev` 在国内不可达。
+
 ## 1. 为什么这么分
 
 GitHub Pages 只服务静态文件，跑不了 Node。而本项目必须有服务端（见 README「为什么必须有后端」）。所以是静态前端 + 独立后端。

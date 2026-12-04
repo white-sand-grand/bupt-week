@@ -88,6 +88,26 @@ function ipContext(ip = '9.9.9.9') {
   return { req: { header: (name) => (name === 'CF-Connecting-IP' ? ip : undefined) } }
 }
 
+test('反代注入的 env.clientIp 优先于连接地址：不同客户端各自分桶，不共享 127.0.0.1', async () => {
+  const limiter = createLoginRateLimiter({ maxFailures: 2 })
+  const handler = limiter(async () => {
+    throw new ApiError(401, { stage: 'test', msg: '密码错' })
+  })
+  // Node 入口在 TRUST_PROXY=1 时注入 env.clientIp；连接地址全是反代回环。
+  const context = (clientIp) => ({
+    env: { clientIp, incoming: { socket: { remoteAddress: '127.0.0.1' } } },
+    req: { header: () => undefined },
+  })
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await assert.rejects(handler(context('1.1.1.1')), (error) => error.status === 401)
+  }
+  await assert.rejects(handler(context('1.1.1.1')), (error) => error.status === 429)
+
+  // 另一个真实来源不应被前一个 IP 的失败连坐。
+  await assert.rejects(handler(context('2.2.2.2')), (error) => error.status === 401)
+})
+
 test('对抗：并发失败突刺全额计数，不被读改写竞态免单', async () => {
   const limiter = createLoginRateLimiter({ maxFailures: 5 })
   const handler = limiter(async () => {

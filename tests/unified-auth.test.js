@@ -444,6 +444,38 @@ test('GET /api/auth/wecom/start：换掉 app.bupt 的 redirect，保留 CAS 的 
   assert.equal(target.host, 'app.bupt.edu.cn')
 })
 
+test('GET /api/auth/wecom/start：反代后面用 X-Forwarded-Proto 拼 https callback', async (t) => {
+  const { app } = makeApp()
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, {
+    status: 302,
+    headers: {
+      Location:
+        'https://app.bupt.edu.cn/uc/api/oauth/index?response_type=code&appid=200210806102757400'
+        + '&redirect=https%3A%2F%2Fauth.bupt.edu.cn&state=TST-109420-8UngFvR',
+    },
+  }))
+
+  // nginx 后面请求 URL 的协议是 http，代理用 X-Forwarded-Proto 告知真实协议。
+  const response = await app.request('/api/auth/wecom/start', {
+    headers: { 'X-Forwarded-Proto': 'https' },
+  })
+  const target = new URL(response.headers.get('location'))
+  assert.equal(
+    target.searchParams.get('redirect'),
+    'https://localhost/api/auth/wecom/callback',
+  )
+
+  // 非 http/https 的值一律忽略，退回请求 URL 的协议。
+  const bogus = await app.request('/api/auth/wecom/start', {
+    headers: { 'X-Forwarded-Proto': 'ftp' },
+  })
+  const bogusTarget = new URL(bogus.headers.get('location'))
+  assert.equal(
+    bogusTarget.searchParams.get('redirect'),
+    'http://localhost/api/auth/wecom/callback',
+  )
+})
+
 test('GET /api/auth/wecom/callback：拿到 ticket 后登录并跳回前端', async (t) => {
   const { app, store } = makeApp()
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {

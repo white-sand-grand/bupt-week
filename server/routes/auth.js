@@ -429,7 +429,7 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
     }
 
     const target = new URL(redirectUrl)
-    target.searchParams.set('redirect', `${backendOrigin(c.req.url)}/api/auth/wecom/callback`)
+    target.searchParams.set('redirect', `${backendOrigin(c)}/api/auth/wecom/callback`)
 
     const response = c.redirect(target.toString())
 
@@ -544,10 +544,18 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
   return routes
 }
 
-/** 从请求 URL 反推本站来源（不带尾斜杠），用于拼 callback 的绝对地址。 */
-function backendOrigin(requestUrl) {
-  const url = new URL(requestUrl)
-  return `${url.protocol}//${url.host}`
+/**
+ * 从请求反推本站来源（不带尾斜杠），用于拼 callback 的绝对地址。
+ *
+ * 反向代理（nginx / Cloudflare Tunnel）后面，请求 URL 的协议恒为 http，
+ * 必须优先采用代理覆写的 X-Forwarded-Proto；只接受 http/https 两个值，
+ * 其余一律忽略。Workers 上 URL 本身就是 https，没有该头也不受影响。
+ */
+function backendOrigin(c) {
+  const url = new URL(c.req.url)
+  const forwarded = (c.req.header('x-forwarded-proto') || '').trim().toLowerCase()
+  const protocol = forwarded === 'http' || forwarded === 'https' ? forwarded : url.protocol.replace(':', '')
+  return `${protocol}://${url.host}`
 }
 
 /**
