@@ -1155,7 +1155,7 @@ test('教程浮窗：手机点击打开，320px 长姓名与亮暗主题均适�
       assert.ok(closeRect.y >= 0 && closeRect.y + closeRect.height <= 740, '读到最后一块时，关闭按钮仍应留在视口内')
       await page.getByRole('button', { name: '关闭教程' }).tap()
       assert.equal(await guide.isVisible(), false)
-      assert.equal(await page.evaluate(() => document.documentElement.style.overflow), '')
+      await page.waitForFunction(() => document.documentElement.style.overflow === '')
     }
   } finally {
     await context.close()
@@ -1199,7 +1199,7 @@ test('教程浮窗：四块内容、居中模糊背景、焦点隔离与多种�
     await page.keyboard.press('Escape')
     assert.equal(await guide.isVisible(), false)
     assert.equal(await tutorial.evaluate((el) => el === document.activeElement), true, '关闭后焦点回到教程入口')
-    assert.equal(await page.evaluate(() => document.documentElement.style.overflow), '')
+    await page.waitForFunction(() => document.documentElement.style.overflow === '')
     await tutorial.click()
     await closeButton.click()
     assert.equal(await guide.isVisible(), false)
