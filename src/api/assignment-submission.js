@@ -4,18 +4,54 @@ const UPLOAD_PATH = '/api/ucloud/assignment/upload'
 const UPLOAD_STALL_MS = 45_000
 // 给 Cloudflare 约 100 秒的单请求上限留余量，避免界面等待到连接已被边缘断开。
 const UPLOAD_RESPONSE_MS = 90_000
+const VIEW_TIMEOUT_MS = 20_000
+const SUBMIT_TIMEOUT_MS = 90_000
 
-export const getAssignmentSubmitView = (sessionId, assignmentId) =>
-  api('/api/ucloud/assignment/submit-view', {
-    method: 'POST',
-    body: { sessionId, assignmentId },
-  }).then((data) => data.submitView)
+/** 为 fetch 请求加超时，并把外部取消信号的 abort 透传下去。 */
+async function withTimeout(timeoutMs, signal, run) {
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  const forwardAbort = () => controller.abort()
+  if (signal) {
+    if (signal.aborted) controller.abort()
+    else signal.addEventListener('abort', forwardAbort, { once: true })
+  }
+  try {
+    return await run(controller.signal)
+  } catch (error) {
+    if (timedOut) {
+      const timeoutError = new Error('请求超时，请稍后重试')
+      timeoutError.name = 'TimeoutError'
+      throw timeoutError
+    }
+    throw error
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', forwardAbort)
+  }
+}
 
-export const submitAssignment = (sessionId, { assignmentId, content, attachmentIds }) =>
-  api('/api/ucloud/assignment/submit', {
-    method: 'POST',
-    body: { sessionId, assignmentId, content, attachmentIds },
-  })
+export const getAssignmentSubmitView = (sessionId, assignmentId, { signal } = {}) =>
+  withTimeout(VIEW_TIMEOUT_MS, signal, (requestSignal) =>
+    api('/api/ucloud/assignment/submit-view', {
+      method: 'POST',
+      body: { sessionId, assignmentId },
+      signal: requestSignal,
+    }),
+  ).then((data) => data.submitView)
+
+export const submitAssignment = (sessionId, { assignmentId, content, attachmentIds, signal } = {}) =>
+  withTimeout(SUBMIT_TIMEOUT_MS, signal, (requestSignal) =>
+    api('/api/ucloud/assignment/submit', {
+      method: 'POST',
+      body: { sessionId, assignmentId, content, attachmentIds },
+      signal: requestSignal,
+    }),
+  )
 
 function jsonPayload(xhr) {
   try {

@@ -15,6 +15,9 @@ const props = defineProps({
 
 const emit = defineEmits(['submitted'])
 
+// 与部署文档中的 nginx / Cloudflare 上传上限保持一致。
+const MAX_FILE_BYTES = 100 * 1024 * 1024
+
 const sessionId = computed(() => auth.sessionIdFor('ucloud'))
 const content = ref('')
 const files = ref([])
@@ -74,8 +77,8 @@ function markConfirmed() {
   emit('submitted', assignmentId.value)
 }
 
-async function readSchoolStatus() {
-  const view = await getAssignmentSubmitView(sessionId.value, assignmentId.value)
+async function readSchoolStatus(signal) {
+  const view = await getAssignmentSubmitView(sessionId.value, assignmentId.value, { signal })
   return { submitted: isSubmittedRecord(view), view }
 }
 
@@ -103,11 +106,11 @@ async function refreshStatus() {
   }
 }
 
-async function confirmSubmission() {
+async function confirmSubmission(signal) {
   for (const delayMs of [0, 1500, 4000]) {
     if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs))
     try {
-      const result = await readSchoolStatus()
+      const result = await readSchoolStatus(signal)
       if (result.submitted) {
         submitted.value = true
         markConfirmed()
@@ -121,9 +124,22 @@ async function confirmSubmission() {
 }
 
 function addFiles(event) {
+  if (submitting.value) return
   const incoming = [...(event.target.files || [])]
   const existing = new Set(files.value.map(fileKey))
-  files.value = [...files.value, ...incoming.filter((file) => !existing.has(fileKey(file)))]
+  const accepted = []
+  const tooLarge = []
+  for (const file of incoming) {
+    if (existing.has(fileKey(file))) continue
+    if (file.size > MAX_FILE_BYTES) tooLarge.push(file.name)
+    else accepted.push(file)
+  }
+  files.value = [...files.value, ...accepted]
+  if (tooLarge.length) {
+    error.value = `单个附件不能超过 ${formatSize(MAX_FILE_BYTES)}：${tooLarge.join('、')}`
+  } else if (error.value.startsWith('单个附件不能超过')) {
+    error.value = ''
+  }
   event.target.value = ''
 }
 
@@ -144,24 +160,27 @@ async function runSubmit() {
   submissionSent.value = false
   error.value = ''
   progress.value = null
+  // 确认时快照载荷：上传可能持续很久，期间输入的变化不应进入这次提交。
+  const filesToSend = [...files.value]
+  const contentToSend = content.value
   const controller = new AbortController()
   uploadController.value = controller
 
   try {
     const attachmentIds = []
-    for (const [index, file] of files.value.entries()) {
+    for (const [index, file] of filesToSend.entries()) {
       const key = fileKey(file)
       let attachmentId = uploadedIds.get(key)
       if (!attachmentId) {
         uploadingFiles.value = true
-        progress.value = { index: index + 1, count: files.value.length, name: file.name, loaded: 0, total: file.size, sent: false }
+        progress.value = { index: index + 1, count: filesToSend.length, name: file.name, loaded: 0, total: file.size, sent: false }
         try {
           attachmentId = await uploadAssignmentFile(sessionId.value, {
             file,
             userId: props.uploadUserId,
             signal: controller.signal,
             onProgress: (event) => {
-              progress.value = { index: index + 1, count: files.value.length, name: file.name, ...event }
+              progress.value = { index: index + 1, count: filesToSend.length, name: file.name, ...event }
             },
           })
         } finally {
@@ -175,18 +194,33 @@ async function runSubmit() {
     submissionSent.value = true
     await submitAssignment(sessionId.value, {
       assignmentId: assignmentId.value,
-      content: content.value,
+      content: contentToSend,
       attachmentIds,
+      signal: controller.signal,
     })
 
-    const confirmed = await confirmSubmission()
+    const confirmed = await confirmSubmission(controller.signal)
     if (!confirmed) {
       uncertain.value = true
       error.value = '提交请求已发送，但学校暂未确认记录。请先核对状态，不要直接重复提交。'
     }
   } catch (caught) {
+    const status = Number(caught?.status)
+    if (status === 409) {
+      // 后端确认学校已有记录：刷新成“已提交”，不要误导用户重试。
+      const alreadySubmitted = await refreshStatus()
+      if (alreadySubmitted !== true && !error.value) {
+        error.value = caught?.message || '学校已记录这份作业的提交，请先核对作业状态。'
+      }
+      return
+    }
+    if (status >= 400 && status < 500) {
+      // 后端在学校之前就拒绝了（如会话过期、参数错误），结果明确，不能报“未知”。
+      error.value = caught?.message || '提交失败，请检查登录状态后重试。'
+      return
+    }
     if (submissionSent.value) {
-      const confirmed = await confirmSubmission()
+      const confirmed = await confirmSubmission(controller.signal)
       if (confirmed) return
       uncertain.value = true
       error.value = '提交结果暂时无法确认。请先核对学校状态，不要直接重复提交。'
@@ -247,13 +281,13 @@ onUnmounted(() => uploadController.value?.abort())
       <template v-else-if="!uncertain">
         <label class="submit-field">
           <span>提交正文（可选）</span>
-          <textarea v-model="content" rows="4" aria-label="提交正文" placeholder="填写给老师的提交内容" />
+          <textarea v-model="content" rows="4" :disabled="submitting" aria-label="提交正文" placeholder="填写给老师的提交内容" />
         </label>
 
         <label class="submit-picker">
-          <input ref="fileInput" type="file" multiple @change="addFiles">
+          <input ref="fileInput" type="file" multiple :disabled="submitting" @change="addFiles">
           <span>添加附件</span>
-          <small>文件会逐个上传，上传期间可取消。</small>
+          <small>文件会逐个上传，上传期间可取消；单个文件不超过 {{ formatSize(MAX_FILE_BYTES) }}。</small>
         </label>
 
         <ul v-if="files.length" class="submit-files" aria-label="待上传附件">

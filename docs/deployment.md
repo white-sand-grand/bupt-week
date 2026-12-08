@@ -77,6 +77,32 @@ location / {
 `Cache-Control` 与下载功能。Cloudflare 的行为依据见
 [Origin Cache Control](https://developers.cloudflare.com/cache/concepts/cache-control/)。
 
+### 实验提交的附件上传限额
+
+实验性站内提交会把附件经 `/api/ucloud/assignment/upload` 转发到学校。nginx
+默认的 `client_max_body_size 1m` 会在请求到达 Node 前返回 413，常见 PDF / Word
+附件直接失败；前端 `AssignmentSubmitPanel.vue` 的 `MAX_FILE_BYTES` 也按同一上限
+预检。若启用该功能，给上传路径单独放宽（与 Cloudflare 套餐的请求体上限对齐，
+当前取 100 MB）：
+
+```nginx
+# 精确匹配优先于 /api/ 前缀；proxy_set_header 必须与现有 /api/ 块保持一致
+location = /api/ucloud/assignment/upload {
+    client_max_body_size 100m;
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $bupt_week_proto;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_request_buffering off;
+    proxy_read_timeout 300s;
+}
+```
+
+`$bupt_week_proto` 是 §0 里隧道/局域网直连的来源映射；若站点没有这个 map，
+换成与现有 `/api/` 块相同的变量。改完先 `nginx -t`，再实际传一个大于 1 MB
+的附件验证；前端上限与这里的 `client_max_body_size` 应保持同步。
+
 前端的健康检查与登录恢复并行，健康检查等待上限为 10 秒；这能避免状态灯拖住
 企微识别，但不会缩短底层 DNS/TLS 与跨境链路耗时。
 

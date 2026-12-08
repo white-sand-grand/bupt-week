@@ -18,7 +18,7 @@ npm run build
 tar czf - server scripts/with-env-proxy.mjs package.json package-lock.json dist \
   | ssh "$HOST" "
     set -e
-    rm -rf $REMOTE.new
+    rm -rf $REMOTE.new $REMOTE.failed
     mkdir -p $REMOTE.new
     tar xzf - -C $REMOTE.new
     cd $REMOTE.new
@@ -27,7 +27,21 @@ tar czf - server scripts/with-env-proxy.mjs package.json package-lock.json dist 
     mv $REMOTE $REMOTE.old
     mv $REMOTE.new $REMOTE
     chown -R root:root $REMOTE
-    systemctl restart bupt-week
+    if ! systemctl restart bupt-week; then
+      echo '新版本重启失败，准备回滚' >&2
+    fi
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+      if curl -sf --max-time 5 http://127.0.0.1:8787/api/health >/dev/null; then
+        exit 0
+      fi
+      sleep 1
+    done
+    mv $REMOTE $REMOTE.failed
+    mv $REMOTE.old $REMOTE
+    chown -R root:root $REMOTE
+    systemctl restart bupt-week || echo '回滚后重启失败，请手动检查' >&2
+    echo '新版本健康检查失败，已回滚到上一版本' >&2
+    exit 1
   "
 
 ssh "$HOST" 'curl -sf --max-time 5 http://127.0.0.1:8787/api/health && echo " <- backend ok"'
