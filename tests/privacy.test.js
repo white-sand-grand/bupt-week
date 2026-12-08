@@ -36,7 +36,11 @@ function happyUpstream() {
       return json({ access_token: 'at', refresh_token: 'rt', expires_in: 7199 })
     }
     if (target.includes('ykt-basics/info')) {
-      return json({ code: 200, success: true, data: { id: '1', realName: '张三' } })
+      return json({
+        code: 200,
+        success: true,
+        data: { id: '1', realName: '张三', phone: '13800138000', birthday: '2000-01-01' },
+      })
     }
     if (target.includes('jwgl.bupt.edu.cn')) {
       return new Response('<title>教学评价</title>', { headers: { 'set-cookie': 'JSESSIONID=j; Path=/' } })
@@ -90,9 +94,13 @@ test('统一登录：密码不进响应体、不进会话存储、不进日志',
     assert.equal(stored.includes(PASSWORD), false, '密码绝不能进会话存储')
     assert.equal(stored.includes('at'), true, '派生凭证应在服务端会话里（这是设计）')
 
-    // 服务端日志全文无密码
+    // 服务端日志只记录状态：密码、学号、姓名与学校个人资料都不能出现
     for (const line of logs) {
       assert.equal(line.includes(PASSWORD), false, `日志里出现了密码：${line.slice(0, 120)}`)
+      assert.equal(line.includes('2021001234'), false, `日志里出现了学号：${line.slice(0, 120)}`)
+      assert.equal(line.includes('张三'), false, `日志里出现了姓名：${line.slice(0, 120)}`)
+      assert.equal(line.includes('13800138000'), false, `日志里出现了手机号：${line.slice(0, 120)}`)
+      assert.equal(line.includes('2000-01-01'), false, `日志里出现了生日：${line.slice(0, 120)}`)
     }
   } finally {
     restore()

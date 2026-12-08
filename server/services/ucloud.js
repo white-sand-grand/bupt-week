@@ -45,7 +45,11 @@ async function postToken(body, fetchImpl) {
 
   const payload = await readJsonBody(response)
 
-  log('oauth:token', { status: response.status, grant_type: body.grant_type, payload })
+  log('oauth:token', {
+    status: response.status,
+    grant_type: body.grant_type,
+    hasAccessToken: Boolean(payload?.access_token),
+  })
 
   if (!response.ok || !payload?.access_token) {
     throw new ApiError(response.status === 401 ? 401 : 502, {
@@ -96,7 +100,12 @@ export async function getUserInfo(accessToken, fetchImpl = fetch) {
 
   const payload = await readJsonBody(response)
 
-  log('ucloud:info', { status: response.status, payload })
+  log('ucloud:info', {
+    status: response.status,
+    success: payload?.success,
+    code: payload?.code,
+    hasData: Boolean(payload?.data),
+  })
 
   if (!response.ok || payload?.success === false) {
     throw new ApiError(response.status === 401 ? 401 : 502, {
@@ -138,7 +147,7 @@ export async function loginUcloudWithTicket(ticket, { username = '', fetchImpl =
     realName: info.realName || info.name || info.account || '',
   }
 
-  log('login:done', { username: result.username, realName: result.realName })
+  log('login:done', { hasUsername: Boolean(result.username), hasUserId: Boolean(result.userId) })
   return result
 }
 
