@@ -1,8 +1,9 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { extname, resolve } from 'node:path'
 import { chromium, devices } from 'playwright'
 import { serve } from '@hono/node-server'
@@ -91,6 +92,7 @@ const WECHAT_UA =
 let backend
 let vite
 let browser
+let deployedDist
 const staticServers = []
 
 function listen(server, port) {
@@ -155,6 +157,7 @@ after(async () => {
   await vite?.close()
   await close(backend)
   await Promise.all(staticServers.map(close))
+  if (deployedDist) rmSync(deployedDist, { recursive: true, force: true })
 })
 
 // ── 应用挂载 ────────────────────────────────────────────────────────────────
@@ -171,6 +174,53 @@ test('应用真的挂载，并显示后端已连接', async () => {
       timeout: 10000,
     })
   } finally {
+    await page.close()
+  }
+})
+
+test('慢连接：健康检查未完成时仍恢复登录态', async () => {
+  const page = await browser.newPage()
+  let releaseHealth
+  const healthPending = new Promise((resolve) => { releaseHealth = resolve })
+  try {
+    await page.addInitScript((session) => {
+      localStorage.setItem('bupt-week-ucloud-auth', JSON.stringify(session))
+    }, STORED_UCLOUD)
+    await page.route('**/api/health', async (route) => {
+      await healthPending
+      await fulfill(route, { success: true, data: { ok: true } })
+    })
+    await page.route('**/api/ucloud/session', (route) => fulfill(route, {
+      ...UCLOUD_SESSION,
+      data: { ...UCLOUD_SESSION.data, realName: '已恢复的姓名' },
+    }))
+    await page.goto(APP_ORIGIN, { waitUntil: 'domcontentloaded' })
+    await page.waitForFunction(() => document.querySelector('.topbar-auth')?.textContent.includes('已恢复的姓名'), null, { timeout: 1500 })
+    assert.match(await page.textContent('.footnote'), /正在连接后端/)
+  } finally {
+    releaseHealth()
+    await page.unrouteAll({ behavior: 'wait' })
+    await page.close()
+  }
+})
+
+test('慢连接：企微回流立即清理 URL 并核验身份，不等待健康检查', async () => {
+  const page = await browser.newPage()
+  let releaseHealth
+  const healthPending = new Promise((resolve) => { releaseHealth = resolve })
+  try {
+    await page.route('**/api/health', async (route) => {
+      await healthPending
+      await fulfill(route, { success: true, data: { ok: true } })
+    })
+    await page.route('**/api/ucloud/session', (route) => fulfill(route, UCLOUD_SESSION))
+    await page.goto(APP_ORIGIN + '/#/login?wecom=ok&sessionId=uc-sid', { waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.wecom-confirm', { timeout: 1500 })
+    assert.equal(new URL(page.url()).hash, '')
+    assert.equal(await page.evaluate(() => localStorage.getItem('bupt-week-ucloud-auth')), null)
+  } finally {
+    releaseHealth()
+    await page.unrouteAll({ behavior: 'wait' })
     await page.close()
   }
 })
@@ -302,6 +352,30 @@ test('CORS：未放行的来源被浏览器拦下', async () => {
 
     assert.equal(outcome.blocked, true, `本应被拦，实际 ${JSON.stringify(outcome)}`)
     assert.match(outcome.message, /Failed to fetch|NetworkError|CORS/i)
+  } finally {
+    await page.close()
+  }
+})
+
+test('CORS：允许的来源可携带实验上传会话头并读取后端 401', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(ALLOWED_ORIGIN)
+    const outcome = await page.evaluate(async (url) => {
+      try {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'X-BUPT-Session-Id': 'missing-session' },
+          body: new FormData(),
+        })
+        return { status: response.status, payload: await response.json() }
+      } catch (error) {
+        return { blocked: error.message }
+      }
+    }, `${BACKEND_ORIGIN}/api/ucloud/assignment/upload`)
+
+    assert.equal(outcome.status, 401, `自定义上传会话头应通过预检，实际 ${JSON.stringify(outcome)}`)
+    assert.equal(outcome.payload.stage, 'ucloud-auth')
   } finally {
     await page.close()
   }
@@ -1001,6 +1075,143 @@ test('一次登录同时建立两个系统的登录态', async () => {
 
 // ── 移动端与微信内体验 ──────────────────────────────────────────────────────
 
+test('教程入口：悬停展开文字、离开收起，键盘聚焦也能展开', async () => {
+  const page = await browser.newPage({ reducedMotion: 'reduce' })
+  try {
+    await page.goto(APP_ORIGIN, { waitUntil: 'networkidle' })
+    const tutorial = page.getByRole('button', { name: '教程', exact: true })
+    await tutorial.waitFor({ timeout: 3000 })
+    const collapsedWidth = await tutorial.evaluate((el) => el.getBoundingClientRect().width)
+    assert.ok(collapsedWidth >= 44, '铃铛应有足够大的点击区域')
+    assert.equal(await tutorial.locator('svg').count(), 1)
+    assert.equal(await tutorial.locator('.tutorial-label').evaluate((el) => el.getBoundingClientRect().width), 0)
+
+    await tutorial.hover()
+    await page.waitForFunction(() => document.querySelector('.tutorial-label').getBoundingClientRect().width === 32)
+    assert.equal(await tutorial.locator('.tutorial-label').textContent(), '教程')
+    assert.ok(await tutorial.locator('.tutorial-label').evaluate((el) => el.scrollWidth <= el.clientWidth), '教程两个字应完整展示')
+    assert.ok(await tutorial.evaluate((el, width) => el.getBoundingClientRect().width > width, collapsedWidth))
+
+    await page.mouse.move(0, 300)
+    await page.waitForFunction(() => document.querySelector('.tutorial-label').getBoundingClientRect().width === 0)
+    await page.keyboard.press('Tab')
+    assert.equal(await tutorial.evaluate((el) => el === document.activeElement), true)
+    await page.waitForFunction(() => document.querySelector('.tutorial-label').getBoundingClientRect().width > 20)
+    await page.keyboard.press('Tab')
+    await page.waitForFunction(() => document.querySelector('.tutorial-label').getBoundingClientRect().width === 0)
+  } finally {
+    await page.close()
+  }
+})
+
+test('教程浮窗：手机点击打开，320px 长姓名与亮暗主题均适配', async () => {
+  const context = await browser.newContext({ ...devices['iPhone 13'], viewport: { width: 320, height: 740 } })
+  const page = await context.newPage()
+  try {
+    await page.addInitScript((expiresAt) => {
+      localStorage.setItem('bupt-week-ucloud-auth', JSON.stringify({
+        sessionId: 'uc-sid', username: '2021001234', realName: '测试用的较长姓名', expiresAt,
+      }))
+    }, EXPIRES_AT)
+    await page.route('**/api/ucloud/session', (route) => fulfill(route, {
+      ...UCLOUD_SESSION, data: { ...UCLOUD_SESSION.data, realName: '测试用的较长姓名' },
+    }))
+    await page.goto(APP_ORIGIN, { waitUntil: 'networkidle' })
+    const tutorial = page.getByRole('button', { name: '教程', exact: true })
+    await tutorial.waitFor({ timeout: 3000 })
+    const guide = page.getByRole('dialog', { name: '使用教程' })
+    for (const mode of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: mode, reducedMotion: 'reduce' })
+      await tutorial.tap()
+      await guide.waitFor()
+      const layout = await page.evaluate(() => ({
+        overflow: document.documentElement.scrollWidth - innerWidth,
+        buttons: [...document.querySelectorAll('.topbar button')].map((el) => {
+          const rect = el.getBoundingClientRect()
+          return { left: rect.left, right: rect.right, height: rect.height }
+        }),
+      }))
+      assert.ok(layout.overflow <= 0, `${mode} 主题展开教程后不能撑宽页面`)
+      assert.ok(layout.buttons.every((rect) => rect.left >= 0 && rect.right <= 320 && rect.height >= 44), '顶栏按钮应可见且触摸高度达标')
+      const geometry = await guide.evaluate((el) => {
+        const rect = el.getBoundingClientRect()
+        return {
+          left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
+          overflow: el.scrollWidth - el.clientWidth,
+          canScroll: el.scrollHeight > el.clientHeight,
+          background: getComputedStyle(el).backgroundColor,
+          backdrop: getComputedStyle(el, '::backdrop').backdropFilter,
+          firstTop: el.querySelector('section').getBoundingClientRect().top,
+          secondTop: el.querySelectorAll('section')[1].getBoundingClientRect().top,
+        }
+      })
+      assert.ok(geometry.left >= 0 && geometry.right <= 320 && geometry.top >= 0 && geometry.bottom <= 740, '浮窗应完整落在手机视口内')
+      assert.ok(geometry.overflow <= 0 && geometry.canScroll, '内容纵向滚动，不应横向溢出')
+      assert.ok(geometry.secondTop > geometry.firstTop, '手机上教程区块单列排列')
+      assert.equal(geometry.background, mode === 'light' ? 'rgb(247, 245, 240)' : 'rgb(26, 23, 19)')
+      assert.match(geometry.backdrop, /blur\(6px\)/)
+      await guide.getByRole('heading', { name: '添加源', exact: true }).scrollIntoViewIfNeeded()
+      const closeRect = await page.getByRole('button', { name: '关闭教程' }).boundingBox()
+      assert.ok(closeRect.y >= 0 && closeRect.y + closeRect.height <= 740, '读到最后一块时，关闭按钮仍应留在视口内')
+      await page.getByRole('button', { name: '关闭教程' }).tap()
+      assert.equal(await guide.isVisible(), false)
+      assert.equal(await page.evaluate(() => document.documentElement.style.overflow), '')
+    }
+  } finally {
+    await context.close()
+  }
+})
+
+test('教程浮窗：四块内容、居中模糊背景、焦点隔离与多种关闭方式', async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+  try {
+    await page.goto(APP_ORIGIN, { waitUntil: 'networkidle' })
+    await page.getByRole('button', { name: /添加源/ }).click()
+    const tutorial = page.getByRole('button', { name: '教程', exact: true })
+    const guide = page.getByRole('dialog', { name: '使用教程' })
+    const closeButton = page.getByRole('button', { name: '关闭教程' })
+    await tutorial.click()
+    await guide.waitFor()
+    assert.deepEqual(await guide.locator('h3').allTextContents(), ['01作业', '02文件下载', '03班级功能', '04添加源'])
+    assert.equal(await guide.locator('section').count(), 4)
+    for (const section of await guide.locator('section').all()) {
+      assert.equal(await section.getByRole('listitem').count(), 3, '每块教程应完整显示三个说明步骤')
+    }
+    assert.equal(await closeButton.evaluate((el) => el === document.activeElement), true)
+    assert.equal(await page.evaluate(() => document.documentElement.style.overflow), 'hidden')
+    const position = await guide.evaluate((el) => {
+      const rect = el.getBoundingClientRect()
+      const sections = el.querySelectorAll('section')
+      return {
+        centerX: rect.left + rect.width / 2, centerY: rect.top + rect.height / 2,
+        firstTop: sections[0].getBoundingClientRect().top,
+        secondTop: sections[1].getBoundingClientRect().top,
+        backdrop: getComputedStyle(el, '::backdrop').backdropFilter,
+      }
+    })
+    assert.ok(Math.abs(position.centerX - 640) <= 1 && Math.abs(position.centerY - 450) <= 1, '桌面浮窗水平垂直居中')
+    assert.equal(position.firstTop, position.secondTop, '桌面教程区块分两列')
+    assert.match(position.backdrop, /blur\(6px\)/)
+    await page.keyboard.press('Tab')
+    assert.equal(await page.evaluate(() => document.querySelector('.shell').contains(document.activeElement)), false, 'Tab 不能进入浮窗后的页面')
+    await guide.locator('h2').click()
+    assert.equal(await guide.isVisible(), true, '点击内容不会关闭浮窗')
+    await page.keyboard.press('Escape')
+    assert.equal(await guide.isVisible(), false)
+    assert.equal(await tutorial.evaluate((el) => el === document.activeElement), true, '关闭后焦点回到教程入口')
+    assert.equal(await page.evaluate(() => document.documentElement.style.overflow), '')
+    await tutorial.click()
+    await closeButton.click()
+    assert.equal(await guide.isVisible(), false)
+    await tutorial.click()
+    await page.mouse.click(4, 4)
+    assert.equal(await guide.isVisible(), false, '点击背景可关闭')
+    assert.equal(await page.textContent('.view h2'), '添加源', '关闭后保留原来的功能页')
+  } finally {
+    await page.close()
+  }
+})
+
 test('手机宽度下不错位，触摸目标够大', async () => {
   const context = await browser.newContext({ ...devices['iPhone 13'] })
   const page = await context.newPage()
@@ -1032,8 +1243,8 @@ test('主题：首次跟随系统，亮暗变化会更新页面和浏览器颜�
     await page.goto(APP_ORIGIN, { waitUntil: 'networkidle' })
     assert.equal(await page.locator('.brand-mark').count(), 0, '移除左上角的周标识')
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark')
-    assert.equal(await page.locator('body').evaluate((el) => getComputedStyle(el).backgroundColor), 'rgb(18, 20, 23)')
-    assert.equal(await page.locator('meta[name="theme-color"]').getAttribute('content'), '#121417')
+    assert.equal(await page.locator('body').evaluate((el) => getComputedStyle(el).backgroundColor), 'rgb(26, 23, 19)')
+    assert.equal(await page.locator('meta[name="theme-color"]').getAttribute('content'), '#1a1713')
     assert.equal(await page.locator('.login-form .button-primary').evaluate((el) => getComputedStyle(el).backgroundColor), 'rgb(126, 168, 239)')
     assert.ok(await page.getByRole('button', { name: '切换到亮色模式' }).isVisible())
     await page.emulateMedia({ colorScheme: 'light' })
@@ -1326,6 +1537,39 @@ test('课表：切换周次只读缓存，不再请求后端', async () => {
 })
 
 // ── 移动端质量 ────────────────────────────────────────────────────────────────
+
+test('移动端：课表来回横滑不残留渐隐白边，节次列仍固定', async () => {
+  const context = await browser.newContext({ ...devices['iPhone 13'] })
+  const page = await context.newPage()
+  try {
+    await loginAndOpenTimetable(page)
+    await page.waitForSelector('.grid')
+    for (const mode of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: mode })
+      for (const left of [0, 140, 10000, 140, 0]) {
+        const layout = await page.locator('.grid-scroll').evaluate((el, scrollLeft) => {
+          el.scrollLeft = scrollLeft
+          const after = getComputedStyle(el, '::after')
+          return {
+            scrollLeft: el.scrollLeft,
+            scrollRange: el.scrollWidth - el.clientWidth,
+            overlay: after.display !== 'none' && !['none', 'normal'].includes(after.content),
+            scrollerLeft: el.getBoundingClientRect().left + el.clientLeft,
+            periodLeft: el.querySelector('.period').getBoundingClientRect().left,
+            pageOverflow: document.documentElement.scrollWidth - innerWidth,
+          }
+        }, left)
+        assert.equal(layout.overlay, false, `${mode} 主题横滑到 ${layout.scrollLeft}px 时不应有遮住网格的渐隐白边`)
+        assert.ok(layout.scrollRange > 0, '手机上课表仍可横向滚动')
+        assert.ok(Math.abs(layout.scrollLeft - Math.min(left, layout.scrollRange)) <= 1)
+        assert.ok(Math.abs(layout.periodLeft - layout.scrollerLeft) <= 1, '节次列应留在滚动容器左边缘')
+        assert.ok(layout.pageOverflow <= 0, '横向滚动应只发生在课表内部')
+      }
+    }
+  } finally {
+    await context.close()
+  }
+})
 
 /** 把「今天」钉在周六的课表 mock：390px 视口下周六必然在横向滚动区外，
  *  今日列定位逻辑因此是确定性的。夹具日期与测试里 context.clock 钉住的
@@ -1694,6 +1938,73 @@ test('作业：展开懒加载要求与附件，再次展开用缓存，提交�
   }
 })
 
+test('实验提交：默认关闭，开关持久化；上传并经学校回读确认，官方链接保留', async () => {
+  const page = await browser.newPage()
+  let schoolSubmitted = false
+  let uploadCount = 0
+  let submissionPayload = null
+  try {
+    await page.route('**/api/ucloud/assignment/detail', (route) => fulfill(route, {
+      success: true,
+      data: { content: '完成实验并上传报告。', description: '', attachments: [], uploadUserId: 'student-1' },
+    }))
+    await page.route('**/api/ucloud/assignment/submit-view', (route) => fulfill(route, {
+      success: true,
+      data: {
+        submitView: schoolSubmitted
+          ? { assignmentStatus: 0, submitTime: '2026-12-08 12:00:00' }
+          : { assignmentStatus: 99 },
+      },
+    }))
+    await page.route('**/api/ucloud/assignment/upload', async (route) => {
+      uploadCount += 1
+      assert.equal(route.request().headers()['x-bupt-session-id'], 'uc-sid')
+      return fulfill(route, { success: true, data: { attachmentId: 'file-1' } })
+    })
+    await page.route('**/api/ucloud/assignment/submit', async (route) => {
+      submissionPayload = route.request().postDataJSON()
+      schoolSubmitted = true
+      return fulfill(route, { success: true, data: { submitted: true } })
+    })
+
+    await loginAndOpenAssignments(page)
+    await page.waitForSelector('.card')
+    const toggle = page.getByRole('switch', { name: '实验性作业提交' })
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+    assert.equal(await page.locator('.experimental-submit').count(), 0)
+
+    await toggle.click()
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+    assert.equal(await page.evaluate(() => localStorage.getItem('bupt-week-experimental-assignment-submit-v1')), '1')
+
+    const card = page.locator('.card', { hasText: '实验一 线性表' })
+    await card.locator('.card-main').click()
+    await card.locator('.experimental-submit').waitFor()
+    await card.locator('textarea[aria-label="提交正文"]').fill('实验报告正文')
+    await card.locator('input[type="file"]').setInputFiles({
+      name: 'report.txt', mimeType: 'text/plain', buffer: Buffer.from('report'),
+    })
+    await card.getByRole('button', { name: '提交到学校', exact: true }).click()
+    await card.getByRole('button', { name: '确认提交到学校' }).click()
+    await card.locator('.submit-success').waitFor({ timeout: 5000 })
+
+    assert.equal(uploadCount, 1)
+    assert.deepEqual(submissionPayload, {
+      sessionId: 'uc-sid',
+      assignmentId: 'hw-exp1',
+      content: '实验报告正文',
+      attachmentIds: ['file-1'],
+    })
+    assert.match(await card.locator('.go-submit').getAttribute('href'), /assignmentId=hw-exp1/)
+
+    await toggle.click()
+    assert.equal(await card.locator('.experimental-submit').count(), 0)
+    assert.match(await card.locator('.go-submit').getAttribute('href'), /assignmentId=hw-exp1/)
+  } finally {
+    await page.close()
+  }
+})
+
 test('作业要求：纯文本保留换行，空正文给出查看附件的提示', async () => {
   const page = await browser.newPage()
   try {
@@ -2014,15 +2325,14 @@ test('对抗：快速连点重试不会叠加请求（loading 早退 + revision 
  * 本机能跑（Vite 把 /api 代理到后端），部署到 Pages 后解析到
  * white-sand-grand.github.io/api/... 直接 404。本地一切正常，压根发现不了。
  *
- * 所以要把 VITE_BACKEND_URL 设成一个哨兵值，构建出 dist/，
+ * 所以要把 VITE_BACKEND_URL 设成一个哨兵值，构建到独立临时目录，
  * 起静态服务器 Serve 它，再用真浏览器打开——和线上唯一的差别是域名。
  */
 const SENTINEL = 'https://backend.example.invalid'
 const STATIC_PORT = 4173
 const STATIC_ORIGIN = `http://127.0.0.1:${STATIC_PORT}`
 
-async function serveDist() {
-  const dist = resolve(process.cwd(), 'dist')
+async function serveDist(dist) {
   const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' }
   const server = createServer((request, response) => {
     const path = request.url === '/' ? '/index.html' : request.url.split('?')[0]
@@ -2040,19 +2350,23 @@ async function serveDist() {
 
 test('部署形态下企微登录指向后端域名，不是 Pages 自己的', async () => {
   // 用哨兵后端地址构建，模拟线上 Pages + Workers 分离。
-  // shell 只在 Windows 下需要（npm 是 npm.cmd）。
-  execFileSync('npm', ['run', 'build'], {
+  // 不能覆盖 dist/：门禁结束后它仍是可发布的正式构建。
+  const productionIndex = resolve(process.cwd(), 'dist/index.html')
+  const productionHtml = existsSync(productionIndex) ? readFileSync(productionIndex, 'utf8') : null
+  deployedDist = mkdtempSync(resolve(tmpdir(), 'bupt-week-browser-'))
+  execFileSync(process.execPath, ['node_modules/vite/bin/vite.js', 'build', '--outDir', deployedDist, '--emptyOutDir'], {
     cwd: process.cwd(),
     // Vite dev server 会把当前进程设为 development；部署构建必须显式使用生产环境。
     env: { ...process.env, NODE_ENV: 'production', VITE_BACKEND_URL: SENTINEL },
     stdio: 'pipe',
-    shell: process.platform === 'win32',
   })
-  await serveDist()
+  assert.equal(existsSync(productionIndex) ? readFileSync(productionIndex, 'utf8') : null, productionHtml, '测试构建不能覆盖正式发布目录')
+  await serveDist(deployedDist)
 
   const context = await browser.newContext({ userAgent: WECHAT_UA })
   const page = await context.newPage()
   try {
+    await context.route(SENTINEL + '/**', (route) => fulfill(route, { success: true, data: { ok: true } }))
     await context.addInitScript(() => {
       // 避免自动跳转把页面带走，才能断言 href
       sessionStorage.setItem('bupt-week-auto-wecom-tried', '1')
@@ -2076,6 +2390,7 @@ test('部署形态下企微登录指向后端域名，不是 Pages 自己的', a
 test('部署形态下接口请求也打到后端域名', async () => {
   const page = await browser.newPage()
   try {
+    await page.route(SENTINEL + '/**', (route) => fulfill(route, { success: true, data: { ok: true } }))
     const requested = []
     page.on('request', (request) => {
       if (request.url().includes('/api/')) requested.push(request.url())

@@ -15,6 +15,17 @@ test('corsHeadersFor：允许的来源返回完整头', () => {
   })
 })
 
+test('corsHeadersFor：附件上传只额外放行专用会话头', () => {
+  assert.equal(
+    corsHeadersFor('https://example.github.io', ALLOWED, false, true)['Access-Control-Allow-Headers'],
+    'Content-Type, X-BUPT-Session-Id',
+  )
+  assert.equal(
+    corsHeadersFor('https://example.github.io', ALLOWED)['Access-Control-Allow-Headers'],
+    'Content-Type',
+  )
+})
+
 test('corsHeadersFor：来源不在白名单、或没有 Origin 头，返回空', () => {
   assert.deepEqual(corsHeadersFor('https://evil.example.com', ALLOWED), {})
   assert.deepEqual(corsHeadersFor('', ALLOWED), {})

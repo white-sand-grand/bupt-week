@@ -3,9 +3,12 @@ import { computed, onMounted, ref } from 'vue'
 import { api } from './api/client.js'
 import { auth } from './composables/auth.js'
 import { theme } from './composables/theme.js'
+import { experimentalFeatures } from './composables/experimental-features.js'
 import { checkUcloudSession, wecomStartUrl } from './api/auth.js'
 import { isInWechatBrowser } from './utils/platform.js'
+import { friendlyError } from './utils/errors.js'
 import LoginPanel from './components/LoginPanel.vue'
+import TutorialDialog from './components/TutorialDialog.vue'
 import TimetableView from './views/TimetableView.vue'
 import AssignmentView from './views/AssignmentView.vue'
 import CoursewareView from './views/CoursewareView.vue'
@@ -15,6 +18,7 @@ import SourcesView from './views/SourcesView.vue'
 const state = ref('checking')
 const detail = ref('')
 const view = ref('timetable')
+const tutorialDialog = ref(null)
 // 企微自动识别失败的human readable原因（回流 hash 里的 error 码翻译）
 const wecomError = ref('')
 // 企微回流待确认的登录身份。URL 里带回的 sessionId 谁都可以构造——
@@ -50,14 +54,21 @@ async function confirmWecom() {
 }
 
 onMounted(async () => {
+  // 状态灯独立探测，不让慢链路挡住会话恢复或企微回流。
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 10_000)
   try {
-    await api('/api/health')
+    await api('/api/health', { signal: controller.signal })
     state.value = 'ok'
   } catch (error) {
     state.value = 'error'
-    detail.value = error.message
+    detail.value = controller.signal.aborted ? '连接超时，请稍后刷新重试' : friendlyError(error)
+  } finally {
+    clearTimeout(timeout)
   }
+})
 
+onMounted(async () => {
   // 企业微信回流：后端把 sessionId 放在 URL fragment 里带回来（不进 Referer）。
   // 落地后第一件事就是消费它并把 URL 清干净——留着等于把凭证放在地址栏
   // 和历史记录里。sessionId 谁都可以构造，所以不直接落地：先核出姓名请用户
@@ -112,8 +123,36 @@ onMounted(async () => {
       </div>
 
       <div class="topbar-tools">
+        <!-- 悬停或键盘聚焦展开文字，点击打开教程浮窗。 -->
         <button
-          class="theme-toggle"
+          class="tool tutorial"
+          type="button"
+          aria-label="教程"
+          aria-haspopup="dialog"
+          aria-controls="tutorial-dialog"
+          @click="tutorialDialog.open()"
+        >
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4M3 4 1.5 7M21 4l1.5 3" />
+          </svg>
+          <span class="tutorial-label" aria-hidden="true">教程</span>
+        </button>
+        <button
+          class="tool experimental-toggle"
+          type="button"
+          role="switch"
+          :aria-checked="experimentalFeatures.assignmentSubmissionEnabled.value"
+          aria-label="实验性作业提交"
+          :title="experimentalFeatures.assignmentSubmissionEnabled.value ? '关闭实验性作业提交' : '开启实验性作业提交（默认关闭）'"
+          @click="experimentalFeatures.toggleAssignmentSubmission()"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 3h6M10 3v6l-5.5 9.2A1.8 1.8 0 0 0 6 21h12a1.8 1.8 0 0 0 1.5-2.8L14 9V3M7.5 16h9" />
+          </svg>
+          <span>实验</span>
+        </button>
+        <button
+          class="tool theme-toggle"
           type="button"
           :aria-label="theme.mode.value === 'dark' ? '切换到亮色模式' : '切换到暗色模式'"
           :title="theme.mode.value === 'dark' ? '切换到亮色模式' : '切换到暗色模式'"
@@ -212,7 +251,11 @@ onMounted(async () => {
         :ready="auth.jwglReady.value"
         :degraded="auth.loggedIn.value && !auth.jwglReady.value"
       />
-      <AssignmentView v-else-if="view === 'assignment'" :ready="auth.ucloudReady.value" />
+      <AssignmentView
+        v-else-if="view === 'assignment'"
+        :ready="auth.ucloudReady.value"
+        :experimental-submission-enabled="experimentalFeatures.assignmentSubmissionEnabled.value"
+      />
       <CoursewareView v-else-if="view === 'courseware'" :ready="auth.ucloudReady.value" />
       <ClassView v-else-if="view === 'class'" />
       <SourcesView v-else />
@@ -225,6 +268,7 @@ onMounted(async () => {
       <span v-else>后端未连接</span>
     </footer>
   </div>
+  <TutorialDialog ref="tutorialDialog" />
 </template>
 
 <style scoped>
@@ -280,8 +324,9 @@ h1 {
   gap: 1rem;
 }
 
-.theme-toggle {
+.tool {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   gap: 0.5rem;
@@ -297,20 +342,58 @@ h1 {
   cursor: pointer;
 }
 
-.theme-toggle:hover {
+.tool:hover {
   border-color: var(--brand-500);
   color: var(--brand-600);
   background: var(--brand-050);
 }
 
+.experimental-toggle[aria-checked='true'] {
+  border-color: var(--brand-500);
+  color: var(--brand-700);
+  background: var(--brand-050);
+}
+
+.tutorial {
+  gap: 0;
+}
+
+.tutorial-label {
+  width: 0;
+  overflow: hidden;
+  text-indent: 0.5rem;
+  white-space: nowrap;
+  transition: width 0.18s ease;
+}
+
+.tutorial:focus-visible .tutorial-label {
+  width: 2rem;
+}
+
+@media (hover: hover) {
+  .tutorial:hover .tutorial-label {
+    width: 2rem;
+  }
+
+  .tutorial:hover svg {
+    animation: bell-ring 0.15s ease-in-out 4 alternate;
+  }
+}
+
+@keyframes bell-ring {
+  to { transform: rotate(15deg); }
+}
+
 .topbar-auth {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 0.5rem;
   font-size: 0.8125rem;
 }
 
 .who {
+  min-width: 0;
   max-width: 8rem;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -320,6 +403,7 @@ h1 {
 }
 
 .link-button {
+  flex-shrink: 0;
   min-height: var(--touch);
   padding: 0 0.5rem;
   border: 1px solid transparent;
@@ -487,8 +571,13 @@ h1 {
     gap: 0.375rem;
   }
 
-  .theme-toggle {
+  .experimental-toggle {
+    gap: 0;
     padding: 0;
+  }
+
+  .experimental-toggle span {
+    display: none;
   }
 
   .who {

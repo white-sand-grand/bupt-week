@@ -18,15 +18,15 @@ const fail = (name, detail) => {
 }
 
 // ── 1. 体积预算 ──────────────────────────────────────────────────────────────
-// 预算按当前实测 + ~30% 余量设定，防的是“不知不觉长成大包子”：
+// 预算按当前实测与受控余量设定，防的是“不知不觉长成大包子”：
 // 引入大依赖/忘记 tree-shake 时在这里被拦下，而不是上线后被用户感知。
 // 有意放宽预算时请连同理由一起改这里。
 
 const BUDGETS = [
-  { kind: 'js', gzipLimitKB: 60, rawLimitKB: 200 },
-  // Agent 授权与班级资料源新增表单；原版 CSS 已为 40918 字节，40KB 仅余 42 字节。
-  // 原始预算增加到 44KB，压缩预算及所有运行时阈值保持原值。
-  { kind: 'css', gzipLimitKB: 10, rawLimitKB: 44 },
+  // 实验提交交互使 JS gzip 达约 62.4KB；预算取 66KB，仍能拦住明显的依赖/代码膨胀。
+  { kind: 'js', gzipLimitKB: 66, rawLimitKB: 200 },
+  // 教程与实验提交 UI 后，CSS 实测约 50.2KB；原始预算增到 52KB，gzip 与运行时阈值不变。
+  { kind: 'css', gzipLimitKB: 10, rawLimitKB: 52 },
 ]
 const HTML_LIMIT_KB = 6
 

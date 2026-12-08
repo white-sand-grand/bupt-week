@@ -2,21 +2,19 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { cspPlugin } from '../vite.config.js'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const DIST = resolve(ROOT, 'dist')
+const DIST = mkdtempSync(resolve(tmpdir(), 'bupt-week-pages-'))
 
 test.before(() => {
-  rmSync(DIST, { recursive: true, force: true })
-  // shell 只在 Windows 下需要（npm 是 npm.cmd，execFileSync 不做 PATHEXT 解析）；
-  // Unix 上多一层 shell 反而引号处理变脆。
-  execFileSync('npm', ['run', 'build'], {
+  // 测试产物独立保存，不能清空或覆盖待发布的 dist/。
+  execFileSync(process.execPath, ['node_modules/vite/bin/vite.js', 'build', '--outDir', DIST, '--emptyOutDir'], {
     cwd: ROOT,
     stdio: 'pipe',
-    shell: process.platform === 'win32',
   })
 })
 
@@ -68,7 +66,7 @@ test('CSP 插件：内联主题脚本算进 script-src hash，后端来源只在
   assert.doesNotMatch(local, /unsafe-inline/, 'script-src 不允许 unsafe-inline 兜底')
   assert.doesNotMatch(local, /VITE_BACKEND_URL/, '本地构建不带后端来源')
   // meta 必须在内联脚本之前：CSP 从解析到它的位置开始生效
-  assert.ok(local.indexOf('Content-Security-Policy') < local.indexOf('<script>'), 'CSP meta 应在脚本之前')
+  assert.ok(local.indexOf('Content-Security-Policy') < local.indexOf('<script'), 'CSP meta 应在脚本之前')
 
   const deployed = cspPlugin({ VITE_BACKEND_URL: 'https://backend.example/' }).transformIndexHtml.handler(sample)
   assert.match(deployed, /connect-src 'self' https:\/\/backend\.example/)
@@ -87,12 +85,22 @@ test('产物带 CSP meta，hash 与产物里实际的内联脚本一致', () => 
   assert.ok(meta, '产物里应注入 CSP meta')
   const csp = meta[1]
 
-  const inline = /<script>([\s\S]*?)<\/script>/.exec(html)
+  const inline = /<script data-cfasync="false">([\s\S]*?)<\/script>/.exec(html)
   assert.ok(inline, '产物应保留内联主题脚本')
   const hash = createHash('sha256').update(inline[1]).digest('base64')
   assert.ok(csp.includes(`'sha256-${hash}'`), 'script-src hash 必须与内联脚本逐字节对应，否则主题预置脚本被 CSP 拦掉')
-  assert.ok(html.indexOf('Content-Security-Policy') < html.indexOf('<script>'), 'CSP meta 应在内联脚本之前')
+  assert.ok(html.indexOf('Content-Security-Policy') < html.indexOf('<script'), 'CSP meta 应在内联脚本之前')
 
   // 部署构建由 deploy.yml 设 VITE_BACKEND_URL；本机构建没有它，CSP 也不该出现占位符
   assert.ok(!csp.includes('%'), 'CSP 里不该有未展开的占位符')
+})
+
+test('产物的主题与入口脚本不受 Cloudflare Rocket Loader 延后执行', () => {
+  const html = readFileSync(resolve(DIST, 'index.html'), 'utf8')
+  const tags = [...html.matchAll(/<script\b[^>]*>/g)].map((match) => match[0])
+  assert.ok(tags.some((tag) => tag.includes('type="module"')), '必须检查实际生成的模块入口')
+  for (const tag of tags) {
+    assert.match(tag, /data-cfasync="false"/, '启动脚本必须保持浏览器原生执行顺序')
+    if (tag.includes('src=')) assert.ok(tag.indexOf('data-cfasync=') < tag.indexOf('src='))
+  }
 })

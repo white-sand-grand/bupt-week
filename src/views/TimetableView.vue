@@ -559,27 +559,6 @@ h2 {
   box-shadow: var(--shadow-sm);
 }
 
-/* 右缘渐隐：提示还有列可横向滑动（手机上不易发现可滚）。
-   只在窄屏启用——那里 min-width 40rem 的网格必然超宽。 */
-.grid-scroll::after {
-  content: '';
-  position: absolute;
-  top: 1px;
-  right: 1px;
-  bottom: 1px;
-  width: 2rem;
-  pointer-events: none;
-  background: linear-gradient(90deg, transparent, var(--surface));
-  border-radius: 0 var(--radius-md) var(--radius-md) 0;
-  display: none;
-}
-
-@media (max-width: 43rem) {
-  .grid-scroll::after {
-    display: block;
-  }
-}
-
 .grid {
   border-collapse: collapse;
   width: 100%;

@@ -41,6 +41,55 @@ https://<你的域名>/file/**   ← 课件/附件流式代理
 
 Workers / Pages 部署方式仍保留为备用（见下文），但 `*.workers.dev` 在国内不可达。
 
+### 慢连接与静态资源加载
+
+先分别测内网反代、公网首页、`/api/health` 与带哈希的 JS/CSS，区分源站处理、
+隧道往返与静态下载。`CF-Cache-Status: HIT` 才能证明该次请求命中了边缘缓存；
+浏览器缓存命中和 CF 边缘命中是两件事。
+
+Nginx 的站点 `server` 块可加入下列配置，并把两个 `location` 的内容合并进已有块：
+
+```nginx
+gzip_vary on;
+gzip_proxied any;
+gzip_comp_level 5;
+gzip_min_length 1024;
+gzip_types text/css application/javascript image/svg+xml;
+
+location /assets/ {
+    gzip on;
+    try_files $uri =404;
+    expires 30d;
+    add_header Cache-Control "public, immutable";
+}
+
+location / {
+    gzip on;
+    add_header Cache-Control "no-cache";
+    try_files $uri $uri/ /index.html;
+}
+```
+
+压缩仅在静态路径开启，减少静态缓存未命中时穿过 Tunnel 的字节。
+带哈希资源长期缓存；HTML 每次重验证，避免继续指向旧版本。
+`/api/`、`/file/` 的代理配置独立保留，个人数据继续 `no-store`，不设置全站 Cache Everything。
+修改前备份站点配置，`nginx -t` 通过后 reload，再实测响应的 `Content-Encoding`、
+`Cache-Control` 与下载功能。Cloudflare 的行为依据见
+[Origin Cache Control](https://developers.cloudflare.com/cache/concepts/cache-control/)。
+
+前端的健康检查与登录恢复并行，健康检查等待上限为 10 秒；这能避免状态灯拖住
+企微识别，但不会缩短底层 DNS/TLS 与跨境链路耗时。
+
+构建产物的主题预置与模块入口脚本带 `data-cfasync="false"`，避免 Cloudflare
+Rocket Loader 改写执行顺序、额外下载脚本后才启动页面；该属性在 Vite 生成最终
+标签后加入，并位于 `src` 前。见 [Rocket Loader 排除脚本](https://developers.cloudflare.com/speed/optimization/content/rocket-loader/ignore-javascripts/)。
+
+**发布产物与测试产物分开。** 浏览器跨域测试会使用 `backend.example.invalid`
+作为哨兵域名，只能构建到临时目录；Pages 构建测试也使用临时目录。门禁结束后的
+`dist/` 必须仍是正式构建。发布时先上传新哈希资源，再原子替换 `index.html`；
+保留旧哈希资源供尚未刷新的页面使用。若线上请求出现 `.invalid`，应重新发布
+正式构建，不能通过调整 DNS 或 Tunnel 来修复。
+
 ## 1. 为什么这么分
 
 GitHub Pages 只服务静态文件，跑不了 Node。而本项目必须有服务端（见 README「为什么必须有后端」）。所以是静态前端 + 独立后端。

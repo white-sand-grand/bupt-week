@@ -45,8 +45,12 @@ export function cspPlugin(env = process.env) {
           "object-src 'none'",
         ].join('; ')
         const meta = `<meta http-equiv="Content-Security-Policy" content="${csp}" />`
-        if (html.includes('<script>')) return html.replace('<script>', `${meta}\n    <script>`)
-        return html.replace(/(<head[^>]*>)/, `$1\n    ${meta}`)
+        const withCsp = html.includes('<script>')
+          ? html.replace('<script>', `${meta}\n    <script>`)
+          : html.replace(/(<head[^>]*>)/, `$1\n    ${meta}`)
+        // Rocket Loader 会改写 module 脚本并延后执行；主题预置也必须立即运行。
+        // 在 Vite 生成最终标签之后添加，且位于 src 前，避免再次串行加载 CF 脚本。
+        return withCsp.replace(/<script\b(?![^>]*\bdata-cfasync=)/g, '<script data-cfasync="false"')
       },
     },
   }

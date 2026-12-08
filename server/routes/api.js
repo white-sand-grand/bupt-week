@@ -3,7 +3,14 @@ import { ApiError, readJson } from '../http.js'
 import { resolveResourceDownload } from '../services/resources.js'
 import { fetchTimetable } from '../services/timetable.js'
 import { fetchTimetableWeixin } from '../services/jwglweixin.js'
-import { getAssignmentDetail, listAssignmentsWithCourses, listCourses } from '../services/assignments.js'
+import {
+  getAssignmentDetail,
+  getAssignmentSubmitView,
+  listAssignmentsWithCourses,
+  listCourses,
+  submitAssignment,
+  uploadAssignmentAttachment,
+} from '../services/assignments.js'
 import { listCoursewareTree } from '../services/courseware.js'
 import { slideSessionExpiry } from './auth.js'
 import { deleteSessionIfUnchanged } from '../session-guard.js'
@@ -99,8 +106,63 @@ export function createApiRoutes({ getSessionStore }) {
       throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
     }
 
-    const detail = await getAssignmentDetail({ token: session.accessToken, assignmentId })
+    const detail = await getAssignmentDetail({ token: session.accessToken, userId: session.userId, assignmentId })
     return c.json({ success: true, data: detail })
+  })
+
+  routes.post('/ucloud/assignment/submit-view', async (c) => {
+    const { sessionId, assignmentId } = await readJson(c.req.raw)
+    const session = await getSessionStore().get(sessionId)
+    if (!session || session.kind !== 'ucloud') {
+      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
+    }
+
+    const view = await getAssignmentSubmitView({ token: session.accessToken, assignmentId })
+    const slid = slideSessionExpiry(session)
+    if (slid !== session) await getSessionStore().set(sessionId, slid)
+    return c.json({ success: true, data: { submitView: view } })
+  })
+
+  routes.post('/ucloud/assignment/upload', async (c) => {
+    // 上传文件体是流式 multipart，sessionId 走专用头，不解析/缓冲整个文件，
+    // 也不把这个会话标识转发给学校。
+    const sessionId = c.req.header('X-BUPT-Session-Id') || ''
+    const store = getSessionStore()
+    const session = await store.get(sessionId)
+    if (!session || session.kind !== 'ucloud') {
+      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
+    }
+
+    const attachmentId = await uploadAssignmentAttachment({ token: session.accessToken, request: c.req.raw })
+    const slid = slideSessionExpiry(session)
+    if (slid !== session) await store.set(sessionId, slid)
+    return c.json({ success: true, data: { attachmentId } })
+  })
+
+  routes.post('/ucloud/assignment/submit', async (c) => {
+    const { sessionId, assignmentId, content = '', attachmentIds = [] } = await readJson(c.req.raw)
+    const store = getSessionStore()
+    const session = await store.get(sessionId)
+    if (!session || session.kind !== 'ucloud') {
+      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
+    }
+    if (!assignmentId) throw new ApiError(400, '缺少作业 ID')
+    if (typeof content !== 'string') throw new ApiError(400, '提交内容格式无效')
+    if (!Array.isArray(attachmentIds) || attachmentIds.length > 100
+      || attachmentIds.some((id) => typeof id !== 'string' || !id || id.length > 200)) {
+      throw new ApiError(400, '附件列表格式无效')
+    }
+
+    await submitAssignment({
+      token: session.accessToken,
+      userId: session.userId,
+      assignmentId,
+      content,
+      attachmentIds,
+    })
+    const slid = slideSessionExpiry(session)
+    if (slid !== session) await store.set(sessionId, slid)
+    return c.json({ success: true, data: { submitted: true } })
   })
 
   /** 课件视图的课程下拉。作业回填用的是同一服务函数，形状 [{ id, name }]。 */

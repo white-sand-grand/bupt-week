@@ -16,7 +16,7 @@ const mode = ref(preference || (system.matches ? 'dark' : 'light'))
 function apply(value) {
   mode.value = value
   document.documentElement.dataset.theme = value
-  document.querySelector('meta[name="theme-color"]').content = value === 'dark' ? '#121417' : '#f7f5f0'
+  document.querySelector('meta[name="theme-color"]').content = value === 'dark' ? '#1a1713' : '#f7f5f0'
 }
 
 function toggle() {

@@ -7,10 +7,13 @@ import { buildAssignmentUrl } from '../utils/assignment-url.js'
 import { deadlineProgress, formatCountdown } from '../utils/deadline.js'
 import { formatUpdatedAt, beijingDateString } from '../utils/format.js'
 import AssignmentRequirements from '../components/AssignmentRequirements.vue'
+import AssignmentSubmitPanel from '../components/AssignmentSubmitPanel.vue'
 
 const props = defineProps({
   /** 云邮登录态是否就绪。 */
   ready: { type: Boolean, default: false },
+  /** 本机开启的实验功能开关；服务端仍独立校验会话。 */
+  experimentalSubmissionEnabled: { type: Boolean, default: false },
 })
 
 const LEVEL_CLASS = {
@@ -289,9 +292,18 @@ const statusSummary = computed(() => {
               按作业要求完成后点「确认完成」，即可从未提交列表移除；在「显示全部」中可改回未完成。
             </p>
             <p v-else class="detail-hint">
-              在云邮页面提交。已登录过云邮会直达这份作业；若打开后是空白页，
-              请在手机微信里打开本站再点（会自动识别企业微信身份），或稍后再试。
+              {{ experimentalSubmissionEnabled
+                ? '下方可尝试本站实验性提交；上方官方链接始终可用。'
+                : '在云邮页面提交。已登录过云邮会直达这份作业；若打开后是空白页，请在手机微信里打开本站再点，或稍后重试。' }}
             </p>
+            <AssignmentSubmitPanel
+              v-if="experimentalSubmissionEnabled && !isClassAssignment(assignment) && !assignment.isCompleted"
+              :key="assignment.id"
+              :assignment="assignment"
+              :upload-user-id="assignmentsStore.details.value[assignment.id]?.uploadUserId || ''"
+              :ready="ready"
+              @submitted="assignmentsStore.retry()"
+            />
           </div>
         </article>
       </section>

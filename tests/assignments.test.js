@@ -2,7 +2,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createBackend } from '../server/app.js'
 import { MemorySessionStore } from '../server/storage/memory.js'
-import { getAssignmentDetail, listAssignments, listAssignmentsWithCourses } from '../server/services/assignments.js'
+import {
+  getAssignmentDetail,
+  getAssignmentSubmitView,
+  listAssignments,
+  listAssignmentsWithCourses,
+  submitAssignment,
+  uploadAssignmentAttachment,
+} from '../server/services/assignments.js'
 
 /**
  * 作业服务与路由。接口形状按 docs/api-reference.md §2.3–2.4（【实测】）mock。
@@ -73,14 +80,108 @@ test('getAssignmentDetail：参数名是单数 assignmentId，返回正文要求
     { resourceId: '', resourceName: '坏的', resourceType: '' },
   ].filter((item) => item.resourceId))
   assert.equal(detail.attachments.length, 1, '空 resourceId 应被过滤')
+  assert.equal(detail.uploadUserId, '')
+})
+
+test('getAssignmentSubmitView：按作业 ID 读取学校提交记录', async (t) => {
+  let seen = {}
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    seen = { url: String(url), method: options.method, headers: options.headers }
+    return json({ code: 200, success: true, data: { assignmentStatus: 99 } })
+  })
+
+  const view = await getAssignmentSubmitView({ token: 'tk', assignmentId: 'a 1' })
+  assert.match(seen.url, /work\/submit-view\?assignmentId=a\+1/)
+  assert.equal(seen.method, undefined)
+  assert.equal(seen.headers['Blade-Auth'], 'tk')
+  assert.deepEqual(view, { assignmentStatus: 99 })
+})
+
+test('submitAssignment：服务端从学校详情补齐归属字段并提交附件 ID', async (t) => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    calls.push({ url: String(url), options })
+    if (String(url).includes('/work/detail?')) {
+      return json({ code: 200, success: true, data: { assignmentType: '2', commitId: 17, groupId: null } })
+    }
+    return json({ code: 200, success: true, data: {} })
+  })
+
+  await submitAssignment({
+    token: 'tk', userId: 'user-1', assignmentId: 'a1', content: '报告正文', attachmentIds: ['file-1'],
+  })
+
+  assert.equal(calls.length, 3, '先防重读取状态，再读取作业详情，最后提交')
+  assert.match(calls[0].url, /work\/submit-view\?assignmentId=a1/)
+  assert.match(calls[1].url, /work\/detail\?assignmentId=a1/)
+  assert.match(calls[2].url, /work\/submit$/)
+  assert.deepEqual(JSON.parse(calls[2].options.body), {
+    attachmentIds: ['file-1'],
+    assignmentContent: '报告正文',
+    assignmentId: 'a1',
+    assignmentType: 2,
+    commitId: '17',
+    groupId: '',
+    userId: 'user-1',
+  })
+})
+
+test('submitAssignment：学校已记录时返回 409，不再次发送提交请求', async (t) => {
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1
+    return json({ code: 200, success: true, data: { assignmentStatus: 0 } })
+  })
+
+  await assert.rejects(
+    () => submitAssignment({ token: 'tk', userId: 'u1', assignmentId: 'a1' }),
+    (error) => error.status === 409 && /已记录/.test(error.message),
+  )
+  assert.equal(calls, 1, '防重命中后不得读取详情或调用提交端点')
+})
+
+test('uploadAssignmentAttachment：固定上传地址、服务端令牌与流式 multipart 头', async () => {
+  const form = new FormData()
+  form.append('file', new Blob(['hello'], { type: 'text/plain' }), 'report.txt')
+  form.append('userId', 'user-1')
+  form.append('userld', 'user-1')
+  form.append('bizType', '3')
+  const request = new Request('https://app.example/api/ucloud/assignment/upload', {
+    method: 'POST',
+    headers: { 'X-BUPT-Session-Id': 'private-session', Origin: 'https://app.example' },
+    body: form,
+  })
+  let seen = {}
+  const attachmentId = await uploadAssignmentAttachment({
+    token: 'private-token',
+    request,
+    fetchImpl: async (url, options) => {
+      seen = { url: String(url), options }
+      const body = await new Request(String(url), options).formData()
+      assert.equal(body.get('file').name, 'report.txt')
+      assert.equal(body.get('userId'), 'user-1')
+      assert.equal(body.get('bizType'), '3')
+      return json({ code: 200, success: true, data: { id: 'resource-1' } })
+    },
+  })
+
+  assert.equal(attachmentId, 'resource-1')
+  assert.equal(seen.url, 'https://apiucloud.bupt.edu.cn/blade-source/resource/upload/biz')
+  assert.equal(seen.options.method, 'POST')
+  assert.match(seen.options.headers.get('content-type'), /^multipart\/form-data; boundary=/)
+  assert.equal(seen.options.headers.get('Blade-Auth'), 'private-token')
+  assert.equal(seen.options.headers.get('Authorization'), 'Basic c3dvcmQ6c3dvcmRfc2VjcmV0')
+  assert.equal(seen.options.headers.get('Tenant-Id'), '000000')
+  assert.equal(seen.options.headers.get('X-BUPT-Session-Id'), null)
+  assert.equal(seen.options.duplex, 'half')
 })
 
 test('getAssignmentDetail：兼容 MYUCLOUD 的说明别名、结构化正文与空要求', async (t) => {
   const cases = [
     [{ assignmentContent: { className: '教学班', task: '完成第 3 题' }, description: '独立完成' },
-      { content: '{\n  "className": "教学班",\n  "task": "完成第 3 题"\n}', description: '独立完成', attachments: [] }],
-    [{ content: '教材 P30 第 1—5 题' }, { content: '', description: '教材 P30 第 1—5 题', attachments: [] }],
-    [{ assignmentContent: null, assignmentDescription: null }, { content: '', description: '', attachments: [] }],
+      { content: '{\n  "className": "教学班",\n  "task": "完成第 3 题"\n}', description: '独立完成', attachments: [], uploadUserId: '' }],
+    [{ content: '教材 P30 第 1—5 题' }, { content: '', description: '教材 P30 第 1—5 题', attachments: [], uploadUserId: '' }],
+    [{ assignmentContent: null, assignmentDescription: null }, { content: '', description: '', attachments: [], uploadUserId: '' }],
   ]
   for (const [data, expected] of cases) {
     t.mock.method(globalThis, 'fetch', async () => json({ code: 200, success: true, data }))
@@ -191,9 +292,9 @@ test('POST /api/ucloud/assignment/detail：缺 assignmentId 报 400', async () =
   assert.equal((await post(app, '/api/ucloud/assignment/detail', { sessionId: 'uc' })).status, 400)
 })
 
-test('POST /api/ucloud/assignment/detail：登录后可读取老师的要求，无云邮会话不可读取', async (t) => {
+test('POST /api/ucloud/assignment/detail：登录后可读取要求与上传身份，无云邮会话不可读取', async (t) => {
   const { app, store } = makeApp()
-  await store.set('uc', { kind: 'ucloud', accessToken: 'tk', expiresAt: Date.now() + 86400000 })
+  await store.set('uc', { kind: 'ucloud', accessToken: 'tk', userId: 'user-1', expiresAt: Date.now() + 86400000 })
   await store.set('jw', { kind: 'jwgl', cookies: 'x', expiresAt: Date.now() + 86400000 })
   t.mock.method(globalThis, 'fetch', async () => json({
     code: 200, success: true,
@@ -202,11 +303,72 @@ test('POST /api/ucloud/assignment/detail：登录后可读取老师的要求，�
   const response = await post(app, '/api/ucloud/assignment/detail', { sessionId: 'uc', assignmentId: 'a1' })
   assert.equal(response.status, 200)
   assert.deepEqual((await response.json()).data, {
-    content: '<p>完成实验报告</p>', description: '附上源代码', attachments: [],
+    content: '<p>完成实验报告</p>', description: '附上源代码', attachments: [], uploadUserId: 'user-1',
   })
   for (const sessionId of ['jw', 'missing']) {
     assert.equal((await post(app, '/api/ucloud/assignment/detail', { sessionId, assignmentId: 'a1' })).status, 401)
   }
+})
+
+test('提交接口：用当前云邮会话调用状态读取与提交，不接受教务会话', async (t) => {
+  const { app, store } = makeApp()
+  await store.set('uc', { kind: 'ucloud', accessToken: 'tk', userId: 'user-1', expiresAt: Date.now() + 86400000 })
+  await store.set('jw', { kind: 'jwgl', cookies: 'x', expiresAt: Date.now() + 86400000 })
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    calls.push({ url: String(url), options })
+    if (String(url).includes('/work/detail?')) {
+      return json({ code: 200, success: true, data: { assignmentType: 1, commitId: 'c1', groupId: 'g1' } })
+    }
+    if (String(url).includes('/work/submit-view?')) {
+      return json({ code: 200, success: true, data: { assignmentStatus: 99 } })
+    }
+    return json({ code: 200, success: true, data: {} })
+  })
+
+  const viewResponse = await post(app, '/api/ucloud/assignment/submit-view', { sessionId: 'uc', assignmentId: 'a1' })
+  assert.equal(viewResponse.status, 200)
+  assert.deepEqual((await viewResponse.json()).data.submitView, { assignmentStatus: 99 })
+  const submitResponse = await post(app, '/api/ucloud/assignment/submit', {
+    sessionId: 'uc', assignmentId: 'a1', content: '正文', attachmentIds: ['f1'],
+  })
+  assert.equal(submitResponse.status, 200)
+  assert.deepEqual((await submitResponse.json()).data, { submitted: true })
+  assert.equal(calls.length, 4, '前端状态读取 + 服务端防重 + 提交前详情 + 提交请求')
+  assert.equal(JSON.parse(calls[3].options.body).userId, 'user-1')
+  assert.equal((await post(app, '/api/ucloud/assignment/submit', {
+    sessionId: 'jw', assignmentId: 'a1', content: '', attachmentIds: [],
+  })).status, 401)
+})
+
+test('附件上传路由：sessionId 不入 URL，原样流式代理并剥除自定义会话头', async (t) => {
+  const { app, store } = makeApp()
+  await store.set('uc', { kind: 'ucloud', accessToken: 'tk', expiresAt: Date.now() + 86400000 })
+  const form = new FormData()
+  form.append('file', new Blob(['contents'], { type: 'text/plain' }), 'report.txt')
+  form.append('userId', 'user-1')
+  form.append('userld', 'user-1')
+  form.append('bizType', '3')
+  let seen = {}
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    seen = { url: String(url), options }
+    return json({ code: 200, success: true, data: { resourceId: 'file-1' } })
+  })
+
+  const response = await app.request('/api/ucloud/assignment/upload', {
+    method: 'POST',
+    headers: { 'X-BUPT-Session-Id': 'uc' },
+    body: form,
+  })
+  assert.equal(response.status, 200)
+  assert.deepEqual((await response.json()).data, { attachmentId: 'file-1' })
+  assert.equal(seen.url, 'https://apiucloud.bupt.edu.cn/blade-source/resource/upload/biz')
+  assert.equal(seen.options.headers.get('Blade-Auth'), 'tk')
+  assert.equal(seen.options.headers.get('X-BUPT-Session-Id'), null)
+  assert.equal((await new Request(seen.url, seen.options).formData()).get('file').name, 'report.txt')
+  assert.equal((await app.request('/api/ucloud/assignment/upload', {
+    method: 'POST', headers: { 'X-BUPT-Session-Id': 'missing', 'Content-Type': 'multipart/form-data; boundary=x' }, body: '--x--',
+  })).status, 401)
 })
 
 test('POST /api/ucloud/assignments：拉取成功即滑动续期（正常使用不掉线）', async (t) => {

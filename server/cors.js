@@ -9,6 +9,7 @@
 
 const ALLOWED_METHODS = 'GET, POST, OPTIONS'
 const ALLOWED_HEADERS = 'Content-Type'
+const UPLOAD_SESSION_HEADER = 'X-BUPT-Session-Id'
 
 /**
  * 计算某个 origin 对应的 CORS 响应头。
@@ -23,13 +24,15 @@ const ALLOWED_HEADERS = 'Content-Type'
  * @param {string[]} allowedOrigins 配置允许的来源
  * @returns {Record<string, string>} 不允许时返回空对象
  */
-export function corsHeadersFor(origin, allowedOrigins = [], agent = false) {
+export function corsHeadersFor(origin, allowedOrigins = [], agent = false, assignmentUpload = false) {
   if (!origin || !allowedOrigins.includes(origin)) return {}
 
   return {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': ALLOWED_METHODS,
-    'Access-Control-Allow-Headers': agent ? `${ALLOWED_HEADERS}, Authorization, Idempotency-Key` : ALLOWED_HEADERS,
+    'Access-Control-Allow-Headers': agent
+      ? `${ALLOWED_HEADERS}, Authorization, Idempotency-Key`
+      : assignmentUpload ? `${ALLOWED_HEADERS}, ${UPLOAD_SESSION_HEADER}` : ALLOWED_HEADERS,
     ...(agent ? { 'Access-Control-Expose-Headers': 'Retry-After' } : {}),
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
@@ -39,7 +42,12 @@ export function corsHeadersFor(origin, allowedOrigins = [], agent = false) {
 export function backendCors(allowedOrigins = []) {
   return async (c, next) => {
     for (const [name, value] of Object.entries(
-      corsHeadersFor(c.req.header('Origin') || '', allowedOrigins, c.req.path.startsWith('/api/agent/v1/')),
+      corsHeadersFor(
+        c.req.header('Origin') || '',
+        allowedOrigins,
+        c.req.path.startsWith('/api/agent/v1/'),
+        c.req.path === '/api/ucloud/assignment/upload',
+      ),
     )) {
       c.header(name, value)
     }

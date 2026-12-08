@@ -3,6 +3,8 @@ import { ApiError } from '../http.js'
 const API_ORIGIN = 'https://apiucloud.bupt.edu.cn'
 const BUSINESS_AUTH = 'Basic c3dvcmQ6c3dvcmRfc2VjcmV0'
 const TENANT_ID = '000000'
+const UCLOUD_ORIGIN = 'https://ucloud.bupt.edu.cn'
+const UPLOAD_URL = `${API_ORIGIN}/blade-source/resource/upload/biz`
 
 /**
  * 云邮作业。接口形状见 docs/api-reference.md §2.2–2.5（【实测】）。
@@ -159,7 +161,7 @@ export async function listAssignmentsWithCourses({ token, userId, fetchImpl = fe
  * 附件元数据在 data.assignmentResource
  * （resourceId / resourceName / resourceType，无下载链接——下载走 preview-url）。
  */
-export async function getAssignmentDetail({ token, assignmentId, fetchImpl = fetch }) {
+async function fetchAssignmentData({ token, assignmentId, fetchImpl = fetch }) {
   if (!token) {
     throw new ApiError(401, { stage: 'ucloud-auth', msg: '请先登录云邮' })
   }
@@ -168,12 +170,20 @@ export async function getAssignmentDetail({ token, assignmentId, fetchImpl = fet
   }
 
   // 参数名是单数 assignmentId，写成小写 L 的 assignmentld 会报缺少参数
-  const body = await requestJson(
+  return requestJson(
     `${API_ORIGIN}/ykt-site/work/detail?assignmentId=${encodeURIComponent(assignmentId)}`,
     { headers: authHeaders(token) },
     { stage: 'ucloud-assignments', what: '获取作业详情' },
     fetchImpl,
   )
+}
+
+function asText(value) {
+  return value === undefined || value === null || value === '' ? '' : String(value)
+}
+
+export async function getAssignmentDetail({ token, assignmentId, userId = '', fetchImpl = fetch }) {
+  const body = await fetchAssignmentData({ token, assignmentId, fetchImpl })
 
   const data = body?.data || {}
   const text = (value) => typeof value === 'string' ? value
@@ -188,5 +198,117 @@ export async function getAssignmentDetail({ token, assignmentId, fetchImpl = fet
         resourceType: item.resourceType || '',
       })).filter((item) => item.resourceId)
       : [],
+    // 仅供当前页面组装上传表单；不是凭证，不写入 localStorage。
+    uploadUserId: asText(userId),
   }
+}
+
+/** 查询学校记录，用于提交前防重和提交后的确认。 */
+export async function getAssignmentSubmitView({ token, assignmentId, fetchImpl = fetch }) {
+  if (!token) throw new ApiError(401, { stage: 'ucloud-auth', msg: '请先登录云邮' })
+  if (!assignmentId) throw new ApiError(400, '缺少作业 ID')
+
+  const params = new URLSearchParams({ assignmentId: String(assignmentId) })
+  const body = await requestJson(
+    `${API_ORIGIN}/ykt-site/work/submit-view?${params}`,
+    { headers: authHeaders(token) },
+    { stage: 'ucloud-assignment-submit', what: '读取学校提交记录' },
+    fetchImpl,
+  )
+  return body?.data ?? body
+}
+
+/**
+ * 附件上传走固定学校端点。request.body 保持流式转发，避免把大文件读进
+ * Node / Workers 内存；浏览器的 session header 不向学校转发。
+ */
+export async function uploadAssignmentAttachment({ token, request, fetchImpl = fetch }) {
+  if (!token) throw new ApiError(401, { stage: 'ucloud-auth', msg: '请先登录云邮' })
+  const contentType = request.headers.get('content-type') || ''
+  if (!/^multipart\/form-data\s*;\s*boundary=/i.test(contentType)) {
+    throw new ApiError(400, { stage: 'ucloud-assignment-upload', msg: '附件请求格式无效，请重新选择文件' })
+  }
+
+  const headers = new Headers(request.headers)
+  for (const name of ['host', 'origin', 'referer', 'cookie', 'x-bupt-session-id']) headers.delete(name)
+  headers.set('Blade-Auth', token)
+  headers.set('Authorization', BUSINESS_AUTH)
+  headers.set('Tenant-Id', TENANT_ID)
+  headers.set('Origin', UCLOUD_ORIGIN)
+  headers.set('Referer', `${UCLOUD_ORIGIN}/`)
+
+  let response
+  try {
+    response = await fetchImpl(UPLOAD_URL, {
+      method: 'POST',
+      headers,
+      body: request.body,
+      duplex: 'half',
+      redirect: 'manual',
+      signal: request.signal,
+    })
+  } catch {
+    throw new ApiError(502, { stage: 'ucloud-assignment-upload', msg: '附件上传连接中断，请检查网络后重试' })
+  }
+
+  const body = await response.json().catch(() => null)
+  if (response.status === 401) {
+    throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
+  }
+  if (!response.ok || !body || body.success === false || (body.code !== undefined && body.code !== 200)) {
+    throw new ApiError(502, {
+      stage: 'ucloud-assignment-upload',
+      msg: `附件上传失败：${body?.msg || `学校服务 HTTP ${response.status}`}`,
+    })
+  }
+
+  const data = body.data ?? body
+  const value = typeof data === 'string' || typeof data === 'number'
+    ? data
+    : data?.id ?? data?.resourceId ?? data?.fileId ?? data?.attachmentId
+      ?? data?.resource?.id ?? data?.file?.id ?? data?.attachment?.id ?? data?.data?.id
+  if (value === undefined || value === null || value === '') {
+    throw new ApiError(502, { stage: 'ucloud-assignment-upload', msg: '学校没有返回附件编号，请勿重复提交，先核对云邮记录' })
+  }
+  return String(value)
+}
+
+/**
+ * 提交时重新读取作业详情，由服务端填入 userId、assignmentType、commitId、groupId；
+ * 浏览器不负责决定学校记录归属或覆盖这些协议字段。
+ */
+export async function submitAssignment({ token, userId, assignmentId, content = '', attachmentIds = [], fetchImpl = fetch }) {
+  if (!token) throw new ApiError(401, { stage: 'ucloud-auth', msg: '请先登录云邮' })
+  if (!userId) throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮用户信息缺失，请重新登录' })
+  if (!assignmentId) throw new ApiError(400, '缺少作业 ID')
+
+  const currentView = await getAssignmentSubmitView({ token, assignmentId, fetchImpl })
+  const currentStatus = Number(currentView?.assignmentStatus)
+  if (currentStatus === 0 || currentStatus === 1
+    || currentView?.submitTime || currentView?.submitAt || currentView?.submissionId) {
+    throw new ApiError(409, { stage: 'ucloud-assignment-submit', msg: '学校已记录这份作业的提交，请先核对作业状态' })
+  }
+
+  const detail = (await fetchAssignmentData({ token, assignmentId, fetchImpl }))?.data || {}
+  const rawType = Number(detail.assignmentType ?? 0)
+  const payload = {
+    attachmentIds: attachmentIds.map(String),
+    assignmentContent: String(content),
+    assignmentId: String(assignmentId),
+    assignmentType: Number.isFinite(rawType) ? rawType : 0,
+    commitId: asText(detail.commitId),
+    groupId: asText(detail.groupId),
+    userId: String(userId),
+  }
+
+  return requestJson(
+    `${API_ORIGIN}/ykt-site/work/submit`,
+    {
+      method: 'POST',
+      headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    { stage: 'ucloud-assignment-submit', what: '提交作业' },
+    fetchImpl,
+  )
 }

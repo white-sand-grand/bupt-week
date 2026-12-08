@@ -48,14 +48,15 @@
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --ink: #e8eaee;
-  --ink-soft: #c3c8d0;
-  --muted: #8d939e;
-  --line: #33383f;
-  --line-soft: #2a2e34;
-  --surface: #1e2126;
-  --surface-sunken: #17191d;
-  --page: #121417;
+  /* 暖墨色：与浅色的暖纸基调同源，避免切到深色后变成另一套冷灰皮肤。 */
+  --ink: #e9e4da;
+  --ink-soft: #c9c2b6;
+  --muted: #9a938a;
+  --line: #3a342b;
+  --line-soft: #2e2921;
+  --surface: #231f1a;
+  --surface-sunken: #14110e;
+  --page: #1a1713;
 
   --brand-700: #a8c4f5;
   --brand-600: #7ea8ef;
@@ -63,7 +64,7 @@
   --brand-100: #243447;
   --brand-050: #1c2735;
   --button-bg: #7ea8ef;
-  --button-ink: #121417;
+  --button-ink: #1a1713;
 
   --ok: #4ade80;
   --ok-bg: #12281a;
@@ -92,6 +93,11 @@ body {
   line-height: 1.6;
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
+}
+
+/* 深色顶部一层很淡的陶土色微光，让暖墨底色有纵深，而不是一块死平的颜色。 */
+:root[data-theme='dark'] body {
+  background-image: radial-gradient(1100px 520px at 50% -8%, rgb(182 93 64 / 10%), transparent 70%);
 }
 
 /* 微信 webview 里点输入框会放大页面，固定字号避免缩放 */
