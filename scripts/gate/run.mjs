@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process'
 const ROOT = new URL('../..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
 
 const steps = [
-  { name: '单元测试', command: ['npm', 'test'], note: '361 个' },
+  { name: '单元测试', command: ['npm', 'test'], note: '接口与单元测试' },
   { name: '安全门禁', command: [process.execPath, 'scripts/gate/security.mjs'], note: 'audit + 密钥扫描 + 响应头' },
   { name: '生产构建', command: ['npm', 'run', 'build'], note: 'vite build' },
   { name: '浏览器测试', command: ['npm', 'run', 'test:browser'], note: '74 个（需浏览器）' },

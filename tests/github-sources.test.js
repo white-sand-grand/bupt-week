@@ -129,9 +129,8 @@ test('GitHub 错误：限流、私有或缺失仓库、地址迁移与网络失�
 
 test('添加源：跨站引用（Origin/Referer 不在白名单）在取数前拒绝', async (t) => {
   const upstream = t.mock.method(globalThis, 'fetch', () => { throw new Error('不应访问上游') })
-  const app = createBackend({ allowedOrigins: ['https://example.org'] })
-  // 用非回环的请求 URL 才会走到真实准入分支（本机回环形态默认放行）。
   const base = 'https://backend.example'
+  const app = createBackend({ publicBackendOrigin: base, allowedOrigins: ['https://example.org'] })
   const cases = [
     { path: '/api/sources/github', init: { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: 'https://github.com/a/b' }) }, headers: { Origin: 'https://evil.example' } },
     { path: '/api/sources/github/contents?owner=a&repo=b&ref=main&path=', init: { method: 'GET' }, headers: { Referer: 'https://evil.example/page' } },
@@ -148,8 +147,12 @@ test('添加源：跨站引用（Origin/Referer 不在白名单）在取数前�
 test('添加源：匿名浏览按来源限次，防单一客户端打满共享的 GitHub 匿名配额', async (t) => {
   const app = createBackend()
   t.mock.method(globalThis, 'fetch', async () => json(REPOSITORY))
+  const boundary = (Math.floor(Date.now() / 3600000) + 2) * 3600000
+  let now = boundary - 1
+  t.mock.method(Date, 'now', () => now)
   let last
   for (let i = 0; i < 61; i += 1) {
+    if (i === 50) now = boundary
     last = await app.request('/api/sources/github', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

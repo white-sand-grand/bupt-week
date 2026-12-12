@@ -25,7 +25,26 @@ function contentsPath({ owner, repo, path = '', ref = '' }) {
   return `${base}/contents/${path.split('/').map(encodeURIComponent).join('/')}?${new URLSearchParams({ ref })}`
 }
 
-async function githubRequest(path, { raw = false, fetchImpl = fetch } = {}) {
+let resetAt = 0
+let remaining = 0
+
+function reserveRequests(count) {
+  const now = Date.now()
+  if (now >= resetAt) {
+    resetAt = (Math.floor(now / 3600000) + 1) * 3600000
+    remaining = 50
+  }
+  if (count > remaining) {
+    throw new ApiError(429, {
+      msg: 'GitHub 本小时访问额度已用完，请稍后再试',
+      retryAfter: Math.ceil((resetAt - now) / 1000),
+    })
+  }
+  remaining -= count
+}
+
+async function githubRequest(path, { raw = false, fetchImpl = fetch, reserved = false } = {}) {
+  if (!reserved) reserveRequests(1)
   let response
   try {
     response = await fetchImpl(`${API_ORIGIN}${path}`, {
@@ -100,7 +119,10 @@ export async function listGithubContents(query, options) {
 
 export async function getGithubFile(query, options) {
   if (!query.path) throw new ApiError(400, '缺少要下载的文件路径')
-  const data = await githubJson(contentsPath(query), options)
+  const path = contentsPath(query)
+  reserveRequests(2)
+  options = { ...options, reserved: true }
+  const data = await githubJson(path, options)
   if (data.type !== 'file' || data.target || data.submodule_git_url || !/^[a-f0-9]{40,64}$/.test(data.sha || '')) {
     throw new ApiError(422, '该项目不是普通文件，请前往原仓库查看')
   }
