@@ -35,12 +35,12 @@ test('corsHeadersFor：带路径的配置永远匹配不上（常见误配）', 
   assert.deepEqual(corsHeadersFor('https://example.github.io', ['https://example.github.io/BUPT-week/']), {})
 })
 
-test('normalizeProxyResponse：没有需要变动的头时原样返回', () => {
+test('normalizeProxyResponse：没有 CORS 时也禁止缓存', () => {
   const original = new Response('hello', { status: 200, headers: { 'Content-Type': 'text/plain' } })
-  assert.equal(normalizeProxyResponse(original, {}), original)
+  assert.equal(normalizeProxyResponse(original).headers.get('cache-control'), 'private, no-store')
 })
 
-test('normalizeProxyResponse：剥掉上游 CORS 头，保留其他头', () => {
+test('normalizeProxyResponse：剥掉上游 CORS 头，只保留白名单头', () => {
   const original = new Response('hello', {
     status: 200,
     headers: {
@@ -48,6 +48,7 @@ test('normalizeProxyResponse：剥掉上游 CORS 头，保留其他头', () => {
       'Access-Control-Expose-Headers': 'x-foo',
       'Content-Type': 'text/plain',
       'X-Amz-Request-Id': 'abc',
+      'Set-Cookie': 'test=1',
     },
   })
 
@@ -57,7 +58,8 @@ test('normalizeProxyResponse：剥掉上游 CORS 头，保留其他头', () => {
   assert.equal(result.headers.get('access-control-allow-origin'), 'https://example.github.io')
   assert.equal(result.headers.get('access-control-expose-headers'), null)
   assert.equal(result.headers.get('content-type'), 'text/plain')
-  assert.equal(result.headers.get('x-amz-request-id'), 'abc')
+  assert.equal(result.headers.get('x-amz-request-id'), null)
+  assert.equal(result.headers.get('set-cookie'), null)
   assert.equal(result.headers.get('vary'), 'Origin')
 })
 

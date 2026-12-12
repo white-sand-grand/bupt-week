@@ -26,20 +26,90 @@ https://<你的域名>/file/**   ← 课件/附件流式代理
   隧道回环来源固定 https，局域网直连按 `$scheme`；真实 IP 头只信任回环来源写入的值
 - 对外：独立 Cloudflare Tunnel（本地 ingress 文件），**不要复用 dashboard 远程托管的
   共享隧道**——那种隧道的本地 config.yml ingress 会被远程配置覆盖
-- 环境变量：`HOST=127.0.0.1`、`TRUST_PROXY=1`、`CORS_ORIGINS`（含公网与局域网来源）、
-  `FRONTEND_URL`；可选 `NODE_OPTIONS=--dns-result-order=ipv4first`
+- 环境变量：`NODE_ENV=production`、`HOST=127.0.0.1`、`TRUST_PROXY=1`、
+  `PUBLIC_BACKEND_ORIGIN=https://<你的域名>`、`CORS_ORIGINS`、`FRONTEND_URL`；
+  可选 `NODE_OPTIONS=--dns-result-order=ipv4first`
 - 前端构建：**不设 `VITE_BACKEND_URL`**（同源相对路径，CSP `connect-src 'self'`）
 - 更新：`sh scripts/deploy-server.sh`（需设置 `DEPLOY_HOST`；本地测试 + 构建 + tar 上传 +
   `npm ci --omit=dev` + 重启）
 - 限流：Node 入口 `TRUST_PROXY=1` 时用反代覆写的 `X-Real-IP` 分桶（否则所有公网
   用户共享 127.0.0.1，10 次错密码全站锁 10 分钟）；反代层另做兜底限速
-- 局域网直连（可选）：反代额外监听内网地址的端口，`CORS_ORIGINS` 加入该来源。
-  注意这是 **HTTP 明文**，只适合可信内网；企业微信登录依赖 Secure cookie，
-  只能在 https 公网域名下用
+- 后端生产业务只接受 `PUBLIC_BACKEND_ORIGIN` 的 Host；保留局域网反代入口时，
+  nginx 必须明确校验其 Host、覆写为规范后端 Host，并将内网来源加入 `CORS_ORIGINS`。
+  企业微信登录依赖 Secure cookie，回调始终使用 https 公网域名
 - 发行版差异：某些系统（如带 SELinux 的发行版）对反代可监听端口有白名单，
   换端口要同步调整，否则 `bind() Permission denied`
 
 Workers / Pages 部署方式仍保留为备用（见下文），但 `*.workers.dev` 在国内不可达。
+
+### 后端 origin、Host 与可信代理（A1）
+
+`PUBLIC_BACKEND_ORIGIN` 和 `CORS_ORIGINS` 的每项只能填纯 origin：
+`https://example.org` 或 `https://example.org:8443`，不能带路径、尾斜杠、查询参数、
+片段或凭证。`FRONTEND_URL` 可以带 Pages 子路径，例如
+`https://user.github.io/bupt-week/`，但同样不能含凭证、查询参数或片段。
+三项均在 Node 启动 / Worker 首次初始化时校验，错误配置立即失败。
+
+Node 在 `NODE_ENV=production`、`TRUST_PROXY=1` 或非回环监听时必须配置
+`PUBLIC_BACKEND_ORIGIN`；未配置的普通本地开发仅接受回环 Host。
+Worker 始终要求显式配置，不根据请求 Host 或转发头猜测公开地址。
+仓库 `wrangler.toml` 中的空值是必填项，部署前必须替换为实例的实际公开 origin。
+
+所有路由（包括 OPTIONS）先校验 Host，再访问学校或存储。域名大小写和默认端口
+规范化后比较；其他端口、尾点或未知 Host 返回 403。企微 callback 固定使用公开
+origin，不受 `X-Forwarded-Host` / `X-Forwarded-Proto` 影响。
+`GET/HEAD /api/health` 额外接受回环 Host，部署脚本原有
+`curl http://127.0.0.1:8787/api/health` 可继续使用；这个例外不放行任何业务接口。
+
+当前 `TRUST_PROXY=1` 仅支持本机反代：`HOST` 必须绑定回环 IP（如 `127.0.0.1`
+或 `::1`），绑定 `0.0.0.0` 等地址会启动失败。每次请求还检查真实 TCP 连接来源，
+只有回环连接才能采用代理覆写的 `X-Real-IP` 和单值 `http/https` 转发协议；其他
+连接和默认关闭状态一律忽略这些头。固定公开 origin 优先于转发协议。
+Worker 忽略客户端提供的这些代理信任信号。
+
+nginx 必须拒绝未知 Host，并覆写代理头；不要让默认站点把任意 Host 转入 Node。
+以下为本机 Tunnel 的最小示意（替换域名和静态目录；已有默认站点应合并而非重复创建）：
+
+```nginx
+# 本机 Tunnel 连接的 HTTP 入口。HTTPS 监听也应配置拒绝未知 Host 的默认站点。
+server {
+    listen 127.0.0.1:8080 default_server;
+    server_name _;
+    return 444;
+}
+
+server {
+    listen 127.0.0.1:8080;
+    server_name week.example.org;
+    root /srv/bupt-week/dist;
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+    location ~ ^/(api|file)(/|$) {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_set_header Host week.example.org;
+        # 该入口仅供本机 Tunnel，公网 HTTPS 在 Cloudflare 终止，不读客户端转发头。
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
+```
+
+上例 `$remote_addr` 是 nginx 看到的连接来源；若经 Tunnel 需要还原用户 IP，
+先仅对实际 Tunnel 回环来源配置 nginx real-IP 信任，再覆写 `X-Real-IP`。
+禁止对所有来源信任客户端 IP 头。非默认公网端口必须在 `PUBLIC_BACKEND_ORIGIN`
+与 nginx 覆写的 Host 中一致填写，不能用省略端口的 `$host` 代替。
+
+如需保留已有内网入口，在 nginx 明确列出允许的域名/IP 与端口（可用 `$http_host`
+的 map 精确校验），通过后再把代理 Host 覆写为公开后端 Host，并保留内网 CORS
+白名单。未知 Host 必须先拒绝；不能无条件把所有 Host 改成可信域名。这样内网
+页面可继续同源调用，企微回调仍固定到公开 HTTPS 地址。
+
+上线前先配置公开 origin 和前端来源，再 `nginx -t` 并重载反代，最后更新后端。
+从服务器分别验证配置 Host 的业务请求、回环健康检查和未知 Host 的拒绝；再用
+手机微信验证 start → callback → Pages 子路径回流。回滚应保留 Host 白名单和
+固定回调边界；该批次不修改会话/业务存储格式。
 
 ### 慢连接与静态资源加载
 
@@ -151,13 +221,16 @@ compatibility_date = "2025-01-01"
 
 [vars]
 CORS_ORIGINS = "https://<user>.github.io"
+PUBLIC_BACKEND_ORIGIN = "https://bupt-week.<subdomain>.workers.dev"
+FRONTEND_URL = "https://<user>.github.io/<repo>/"
 
 [[kv_namespaces]]
 binding = "SESSIONS"
 id = "<上一步的 id>"
 ```
 
-`CORS_ORIGINS` 填你的 Pages 地址。**只填协议+域名+端口，不带路径**——`https://user.github.io` 而不是 `https://user.github.io/BUPT-week/`。CORS 校验的是 origin，不含 path。
+`CORS_ORIGINS` 填你的 Pages origin（不带路径或尾斜杠），`PUBLIC_BACKEND_ORIGIN`
+填后端实际公开 origin；`FRONTEND_URL` 填完整 Pages 地址（允许子路径）。
 
 ## 3. 后端部署
 
@@ -170,7 +243,8 @@ npm run deploy:worker     # wrangler deploy
 ### 本地先验证 Workers 行为
 
 ```sh
-npx wrangler dev          # 本地模拟 Workers 运行时，含 KV
+npx wrangler dev --local --var PUBLIC_BACKEND_ORIGIN:http://127.0.0.1:8787
+# 本地模拟 Workers 运行时，含本地 KV；覆盖公开 origin，避免把本机 Host 当未知域名拒绝。
 ```
 
 **不要跳过这一步直接 deploy。** KV 的最终一致性、`getSetCookie` 的可用性、冷启动行为，都值得在本地先撞一次。
@@ -197,8 +271,11 @@ npx wrangler dev          # 本地模拟 Workers 运行时，含 KV
    ```
 
 4. `npx wrangler deploy`——Cloudflare 自动签证书、建 DNS，无需手动配。
-5. 仓库 **Settings → Variables → Actions** 把 `VITE_BACKEND_URL` 从 workers.dev 改成 `https://api.<你的域名>`，推送 master 让 Pages 重建（它是构建期变量，改了必须重构建）。
-6. `CORS_ORIGINS`/`FRONTEND_URL` 不用动（前端 origin 没变）；企微回调地址按请求 Host 推导，自动跟随新域。
+5. 同步把 `PUBLIC_BACKEND_ORIGIN` 改成新后端 origin 并重新部署 Worker；仓库
+   **Settings → Variables → Actions** 把 `VITE_BACKEND_URL` 从 workers.dev 改成
+   `https://api.<你的域名>`，推送 master 让 Pages 重建（它是构建期变量，改了必须重构建）。
+6. `CORS_ORIGINS`/`FRONTEND_URL` 不用动（前端 origin 没变）；企微回调始终使用
+   `PUBLIC_BACKEND_ORIGIN`，旧后端域名的业务请求将被拒绝。
 7. 验收：家宽/校园网无代理打开前端 → 登录 → 看作业，全通。
 
 速度预期：国内用户落到 CF 海外节点，TTFB 1–3s（见实测），晚高峰可能更差。本项目请求本身要多跳学校服务器，占比可接受。想提速可玩 CloudflareSpeedTest 优选 IP，但那是另一个坑，先不展开。
@@ -303,15 +380,17 @@ Node 按键异步落盘，写入成功后接口才返回；同一目录只运行
 `/api/sources/github/contents`、`/api/sources/github/download`、`/api/byrdocs/search`。
 
 Node 以 TCP 连接的来源地址分桶，忽略客户端提供的 `CF-Connecting-IP`、
-`X-Forwarded-For` 和 `X-Real-IP`。如果前面有 Vite 或反向代理，应用看到的是代理
-地址；公网部署应在代理层按真实客户端 IP 限速。Workers 使用 Cloudflare 覆写的来源头。
+`X-Forwarded-For` 和 `X-Real-IP`。仅在 `TRUST_PROXY=1` 且真实连接来源为回环时，
+采用本机反代覆写的 `X-Real-IP` 分桶；代理层仍需真实客户端 IP 限速。
+Workers 使用 Cloudflare 覆写的来源头。
 
 ## 7. 发布前检查
 
 - [ ] `npm test` 全绿
 - [ ] `npm run test:browser` 全绿（需先 `npx playwright install chromium`）
-- [ ] `npx wrangler dev` 下能完成两个系统的登录
-- [ ] `CORS_ORIGINS` 已改成真实 Pages 地址，且**不含路径**
+- [ ] 本地 `npx wrangler dev --local --var PUBLIC_BACKEND_ORIGIN:http://127.0.0.1:8787` 下能完成两个系统的登录
+- [ ] `PUBLIC_BACKEND_ORIGIN` 已填后端真实 origin，`CORS_ORIGINS` 不含路径或尾斜杠，`FRONTEND_URL` 保留 Pages 子路径
+- [ ] 配置 Host / 回环健康检查成功，未知 Host 的 start/callback 在访问 CAS 前拒绝
 - [ ] 无痕窗口打开 Pages 地址，登录 → 看课表 → 看作业 → 点跳转按钮，全通
 - [ ] 跳转按钮打开的云邮页面确实是**那一门作业**的提交页，不是列表页也不是首页
 - [ ] 后端日志里没有出现密码或完整 token（只允许长度和前后的 redact 形式）

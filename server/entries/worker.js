@@ -40,14 +40,25 @@ function parseOrigins(raw) {
 export default {
   fetch(request, env, executionCtx) {
     if (!cachedApp) {
-      cachedApp = createBackend({
-        getSessionStore: () => getStore(env),
-        // 班级与 Agent 授权共用强一致事务，学校会话仍单独使用 KV。
-        getBusinessService: () => new DurableBusinessClient(env.BUSINESS),
-        allowedOrigins: parseOrigins(env.CORS_ORIGINS),
-        // 企业微信登录成功后跳回前端。必须是公网可达的地址。
-        frontendUrl: env.FRONTEND_URL || '',
-      })
+      try {
+        cachedApp = createBackend({
+          getSessionStore: () => getStore(env),
+          // 班级与 Agent 授权共用强一致事务，学校会话仍单独使用 KV。
+          getBusinessService: () => new DurableBusinessClient(env.BUSINESS),
+          allowedOrigins: parseOrigins(env.CORS_ORIGINS),
+          publicBackendOrigin: env.PUBLIC_BACKEND_ORIGIN || '',
+          requirePublicOrigin: true,
+          // 企业微信登录成功后跳回前端。必须是公网可达的地址。
+          frontendUrl: env.FRONTEND_URL || '',
+        })
+      } catch (error) {
+        // 配置错误只在日志里指明字段，响应不泄漏配置值，也不退回猜测请求 Host。
+        console.error('[worker] 后端配置无效', error.message)
+        return Response.json({ success: false, msg: '后端配置错误，请联系站点维护者' }, {
+          status: 503,
+          headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' },
+        })
+      }
     }
     return cachedApp.fetch(request, env, executionCtx)
   },

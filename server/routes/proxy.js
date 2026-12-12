@@ -6,43 +6,16 @@ import { isAdmitted } from '../admission.js'
 const FILE_ORIGIN = 'https://fileucloud.bupt.edu.cn'
 const SOURCE_ORIGIN = 'https://ucloud.bupt.edu.cn'
 
-// S3 兼容存储会拒绝携带业务鉴权头的请求（收到非 AWS4 签名报 InvalidRequest），
-// 同时靠 Origin / Referer 校验防盗链。两边必须同时满足，只有服务端做得到。
-const STRIPPED_REQUEST_HEADERS = ['authorization', 'blade-auth', 'tenant-id', 'cookie']
-
-// 重建 Response 时要丢掉的传输类头部。transfer-encoding 永远丢（undici 已
-// dechunk）；content-encoding 永远丢——undici 已按它解压过 body，保留头会让
-// 浏览器二次解压；content-length 只在上游带编码时丢（解压后长度变了，保留
-// 会让浏览器按压缩尺寸截断）。二进制附件没有编码，长度是准的——保留它，
-// 前端的下载进度条才能算出百分比。
-const DROP_ON_REBUILD = ['content-encoding', 'transfer-encoding']
-
-// 附件可能是几百 MB 的课件，30s 只够建连不够传完，放宽到 120s（与云邮前端一致）。
 const UPSTREAM_TIMEOUT_MS = 120_000
 
-/**
- * 重整上游响应：剥掉上游的 CORS 头，补上本后端自己的。
- *
- * fetch() 返回的 Response，其 headers 是 immutable 的，任何头变动都必须重建
- * Response，就地 delete/set 会抛 TypeError: immutable。
- * 没有需要变动的头时原样返回，省掉一次响应体重建。
- *
- * @param {Response} response 上游响应
- * @param {Record<string, string>} extraHeaders 要补上的头（通常是本后端的 CORS 头）
- * @returns {Response}
- */
 export function normalizeProxyResponse(response, extraHeaders = {}) {
-  const headers = new Headers(response.headers)
-  const upstreamCors = [...headers.keys()].filter((name) => name.startsWith('access-control-'))
-  const forced = Object.entries(extraHeaders)
-
-  if (upstreamCors.length === 0 && forced.length === 0) return response
-
-  for (const name of upstreamCors) headers.delete(name)
-  if (headers.has('content-encoding')) headers.delete('content-length')
-  for (const name of DROP_ON_REBUILD) headers.delete(name)
-  for (const [name, value] of forced) headers.set(name, value)
-
+  const headers = new Headers(extraHeaders)
+  for (const name of ['content-type', 'content-disposition', 'content-range', 'accept-ranges',
+    'etag', 'last-modified', 'content-length']) {
+    if (response.headers.has(name)) headers.set(name, response.headers.get(name))
+  }
+  if (response.headers.has('content-encoding')) headers.delete('content-length')
+  headers.set('Cache-Control', 'private, no-store')
   const body = response.status === 204 || response.status === 304 ? null : response.body
   return new Response(body, {
     status: response.status,
@@ -59,7 +32,7 @@ export function normalizeProxyResponse(response, extraHeaders = {}) {
 export function mountProxyRoutes(app, { allowedOrigins = [] } = {}) {
   const handler = async (c) => {
     const own = new URL(c.req.url)
-    if (!isAdmitted(c.req.raw, allowedOrigins, `${own.protocol}//${own.host}`)) {
+    if (!isAdmitted(c.req.raw, allowedOrigins, c.get('localDevelopment'))) {
       throw new ApiError(403, '来源不在白名单内，拒绝代理该请求')
     }
 
@@ -70,9 +43,10 @@ export function mountProxyRoutes(app, { allowedOrigins = [] } = {}) {
 
     // 显式构造请求头，只透传读取所需的头（Range 等）。不从 c.req.raw 复制请求
     // 对象——那头是 immutable 的，改写会抛错。
-    const headers = new Headers(c.req.raw.headers)
-    headers.delete('host')
-    for (const name of STRIPPED_REQUEST_HEADERS) headers.delete(name)
+    const headers = new Headers()
+    for (const name of ['range', 'if-range', 'if-none-match', 'if-modified-since']) {
+      if (c.req.header(name)) headers.set(name, c.req.header(name))
+    }
     headers.set('Origin', SOURCE_ORIGIN)
     headers.set('Referer', `${SOURCE_ORIGIN}/`)
 

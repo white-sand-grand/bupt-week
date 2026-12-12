@@ -15,8 +15,7 @@ export function createSourcesRoutes({ allowedOrigins = [] } = {}) {
   const limitDownload = createRequestRateLimiter({ maxRequests: 20, windowMs: 60_000 })
 
   function admit(c) {
-    const own = new URL(c.req.url)
-    if (!isAdmitted(c.req.raw, allowedOrigins, `${own.protocol}//${own.host}`)) {
+    if (!isAdmitted(c.req.raw, allowedOrigins, c.get('localDevelopment'))) {
       throw new ApiError(403, '来源不在白名单内，拒绝代理该请求')
     }
   }

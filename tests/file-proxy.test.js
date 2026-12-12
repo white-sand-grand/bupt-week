@@ -19,7 +19,7 @@ test('/file 代理：构造目标 URL，透传 Range，剥掉鉴权头', async (
     })
   })
 
-  const response = await app.request('/file/ucloud/video/test.mp4?name=%E4%B8%AD&signature=a%2Fb', {
+  const response = await app.request('http://localhost:5173/file/ucloud/video/test.mp4?name=%E4%B8%AD&signature=a%2Fb', {
     headers: {
       Range: 'bytes=0-2',
       Authorization: 'secret',
@@ -79,22 +79,23 @@ test('/file 代理：非回环域名下，来源不在白名单时拒绝代理�
     return new Response('ok')
   })
 
-  // 用完整 URL 模拟线上 Worker 域名，绕开回环放行
+  // 显式配置公开 origin，使用与生产相同的准入策略。
   const base = 'https://bupt-week.example-workers.dev'
+  const production = createBackend({ publicBackendOrigin: base, allowedOrigins: [ALLOWED_ORIGIN] })
 
-  const evilOrigin = await app.request(`${base}/file/x.pdf`, { headers: { Origin: 'https://evil.example.com' } })
+  const evilOrigin = await production.request(`${base}/file/x.pdf`, { headers: { Origin: 'https://evil.example.com' } })
   assert.equal(evilOrigin.status, 403)
   assert.match(await evilOrigin.json().then((b) => b.msg), /白名单/)
 
-  const evilReferer = await app.request(`${base}/file/x.pdf`, {
+  const evilReferer = await production.request(`${base}/file/x.pdf`, {
     headers: { Referer: 'https://evil.example.com/page' },
   })
   assert.equal(evilReferer.status, 403)
 
   // 白名单内的 Origin 放行；两个头都没有（非浏览器客户端）也放行
-  const allowed = await app.request(`${base}/file/x.pdf`, { headers: { Origin: ALLOWED_ORIGIN } })
+  const allowed = await production.request(`${base}/file/x.pdf`, { headers: { Origin: ALLOWED_ORIGIN } })
   assert.equal(allowed.status, 200)
-  const bare = await app.request(`${base}/file/x.pdf`)
+  const bare = await production.request(`${base}/file/x.pdf`)
   assert.equal(bare.status, 200)
 
   assert.equal(requested.length, 2, '只有被放行的请求才应到达上游')

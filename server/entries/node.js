@@ -1,6 +1,8 @@
 import { serve } from '@hono/node-server'
 import { createBackend } from '../app.js'
 import { FileBusinessStore, FileSessionStore } from '../storage/file.js'
+import { createNodeHandler } from '../node-handler.js'
+import { isLoopbackHostname } from '../request-policy.js'
 
 const port = Number(process.env.PORT || 8787)
 // 默认只绑回环。会话里存着上游 Cookie 和 token，不要暴露到局域网。
@@ -8,6 +10,7 @@ const hostname = process.env.HOST || '127.0.0.1'
 // 部署在自控反向代理（nginx）后面时置 1：限流来源改用代理覆写的 X-Real-IP。
 // 只能在「本机反代」场景开——直接对外时这个头客户端可以随便写。
 const trustProxy = process.env.TRUST_PROXY === '1'
+if (!['', '0', '1'].includes(process.env.TRUST_PROXY || '')) throw new Error('TRUST_PROXY 只能设置为 0 或 1')
 
 const allowedOrigins = String(process.env.CORS_ORIGINS || '')
   .split(',')
@@ -24,26 +27,14 @@ const app = createBackend({
   getSessionStore: () => store,
   getClassStore: () => businessStore,
   allowedOrigins,
+  publicBackendOrigin: process.env.PUBLIC_BACKEND_ORIGIN || '',
+  requirePublicOrigin: process.env.NODE_ENV === 'production' || trustProxy || !isLoopbackHostname(hostname),
   // 企业微信登录成功后跳回前端；不设则按 Referer 推断
   frontendUrl: process.env.FRONTEND_URL || '',
 })
 
 serve({
-  // Node 形态没有 Cloudflare 覆写，CF-Connecting-IP 是客户端想写就写的头；
-  // 限流若信它，随机伪造一串就次次新桶。剥掉，限流改读适配器 env 中的
-  // incoming.socket.remoteAddress；直接部署按连接来源隔离。
-  fetch: (request, ...rest) => {
-    request.headers.delete('CF-Connecting-IP')
-    if (trustProxy) {
-      // nginx 每次都会覆写 X-Real-IP（不能用客户端自带值）。把可信来源放进
-      // env.clientIp，限流器按真实客户端分桶，而不是所有请求共享 127.0.0.1。
-      const clientIp = request.headers.get('x-real-ip')
-      if (clientIp && rest[0]) {
-        return app.fetch(request, { ...rest[0], clientIp }, ...rest.slice(1))
-      }
-    }
-    return app.fetch(request, ...rest)
-  },
+  fetch: createNodeHandler(app, { hostname, trustProxy }),
   hostname,
   port,
 }, () => {

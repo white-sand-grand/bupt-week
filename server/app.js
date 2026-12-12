@@ -9,6 +9,7 @@ import { createSourcesRoutes } from './routes/sources.js'
 import { createByrdocsRoutes } from './routes/byrdocs.js'
 import { createAgentRoutes } from './routes/agent.js'
 import { BusinessService } from './services/business.js'
+import { backendRequestPolicy, validateBackendConfig } from './request-policy.js'
 
 /**
  * 后端应用工厂。
@@ -16,13 +17,16 @@ import { BusinessService } from './services/business.js'
  * Node 入口和 Workers 入口调用的是同一个函数，代码不分支。
  * 环境差异（文件系统 / KV / 监听端口）全部由入口注入。
  *
- * @param {{ getSessionStore?: object, getClassStore?: object, allowedOrigins?: string[], frontendUrl?: string }} options
+ * @param {{ getSessionStore?: object, getClassStore?: object, getBusinessService?: Function, allowedOrigins?: string[], frontendUrl?: string, publicBackendOrigin?: string, requirePublicOrigin?: boolean }} options
  */
-export function createBackend({ getSessionStore = null, getClassStore = null, getBusinessService = null, allowedOrigins = [], frontendUrl = '' } = {}) {
+export function createBackend({ getSessionStore = null, getClassStore = null, getBusinessService = null, allowedOrigins = [], frontendUrl = '', publicBackendOrigin = '', requirePublicOrigin = false } = {}) {
+  const config = validateBackendConfig({ allowedOrigins, frontendUrl, publicBackendOrigin, requirePublicOrigin })
+  allowedOrigins = config.allowedOrigins
+  frontendUrl = config.frontendUrl
+  publicBackendOrigin = config.publicBackendOrigin
   const app = new Hono()
   const business = getBusinessService || (getClassStore ? () => new BusinessService(getClassStore()) : null)
 
-  app.use('*', backendCors(allowedOrigins))
   app.use('/api/*', async (c, next) => {
     // 接口响应一律不缓存，避免代理层把登录态相关的数据缓存下来。
     c.header('Cache-Control', 'no-store')
@@ -31,6 +35,8 @@ export function createBackend({ getSessionStore = null, getClassStore = null, ge
     c.header('Referrer-Policy', 'no-referrer')
     await next()
   })
+  app.use('*', backendRequestPolicy(publicBackendOrigin))
+  app.use('*', backendCors(allowedOrigins))
 
   app.get('/api/health', (c) =>
     c.json({ success: true, data: { ok: true, now: new Date().toISOString() } }),

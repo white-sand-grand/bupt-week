@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import { request } from 'node:http'
 import { serve } from '@hono/node-server'
 import { createBackend } from '../server/app.js'
+import { createNodeHandler } from '../server/node-handler.js'
 import { MemorySessionStore } from '../server/storage/memory.js'
 
 const CAS_PAGE = '<input type="hidden" name="execution" value="e1s2e3" />'
@@ -144,10 +145,7 @@ test('Node：登录按真实连接地址隔离，伪造代理头不能换桶', a
   casAlwaysRejects(t)
   const { app } = makeApp()
   const server = serve({
-    fetch: (request, ...rest) => {
-      request.headers.delete('CF-Connecting-IP')
-      return app.fetch(request, ...rest)
-    },
+    fetch: createNodeHandler(app, { hostname: '127.0.0.1', trustProxy: false }),
     hostname: '127.0.0.1',
     port: 0,
   })
@@ -195,4 +193,20 @@ test('Node：请求级限速也使用真实连接地址，Workers 继续按 CF �
   assert.equal(await handler(nodeContext('192.0.2.2', undefined)), 'ok')
   assert.equal(await handler(ipContext('203.0.113.1')), 'ok')
   assert.equal(await handler(ipContext('203.0.113.2')), 'ok')
+})
+
+test('Node 代理信任：仅回环连接可按覆写的真实 IP 分桶，不可信连接伪造头不能换桶', async (t) => {
+  casAlwaysRejects(t)
+  for (const remoteAddress of ['127.0.0.1', '203.0.113.1']) {
+    const { app } = makeApp()
+    const handler = createNodeHandler(app, { hostname: '127.0.0.1', trustProxy: true })
+    const attempt = (ip) => handler(new Request('http://localhost/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Real-IP': ip, 'CF-Connecting-IP': ip },
+      body: JSON.stringify({ username: 'u', password: 'bad' }),
+    }), { incoming: { socket: { remoteAddress } } })
+    for (let i = 0; i < 10; i += 1) assert.equal((await attempt('198.51.100.1')).status, 401)
+    assert.equal((await attempt('198.51.100.1')).status, 429)
+    assert.equal((await attempt('198.51.100.2')).status, remoteAddress === '127.0.0.1' ? 401 : 429)
+  }
 })

@@ -15,6 +15,10 @@ new_sqlite_classes = ["BusinessObject"]
 # 会话存储通过 app.js 的 getSessionStore 注入，这里注入 KV 实现。
 
 [vars]
+# 必填：部署前设为实际公开后端 origin（不能带路径或尾斜杠）。
+# 留空会在首次请求初始化时返回 503，不再从任意请求 Host 推导企微回调。
+# 本地用 npx wrangler dev --var PUBLIC_BACKEND_ORIGIN:http://127.0.0.1:8787
+PUBLIC_BACKEND_ORIGIN = ""
 # 允许跨域访问的前端来源，多个用逗号分隔。改成你自己的 Pages 地址。
 CORS_ORIGINS = "https://white-sand-grand.github.io"
 # 企微回流跳回前端的地址（带子路径，原样保留）。不配时 callback 只能靠
