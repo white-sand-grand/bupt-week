@@ -13,7 +13,7 @@ import {
 } from '../services/assignments.js'
 import { listCoursewareTree } from '../services/courseware.js'
 import { slideSessionExpiry } from './auth.js'
-import { deleteSessionIfUnchanged } from '../session-guard.js'
+import { deleteSessionIfUnchanged, updateSessionIfUnchanged } from '../session-guard.js'
 
 /**
  * 本站自己的业务接口。
@@ -74,7 +74,9 @@ export function createApiRoutes({ getSessionStore }) {
     }
 
     if (result.cookies !== session.cookies) {
-      await store.set(sessionId, { ...session, cookies: result.cookies })
+      if (!await updateSessionIfUnchanged(store, sessionId, session, { ...session, cookies: result.cookies })) {
+        throw new ApiError(401, { stage: 'jwgl-auth', msg: '教务登录已退出，请重新登录' })
+      }
     }
 
     return c.json({ success: true, data: { timetable: result.timetable } })
@@ -89,13 +91,16 @@ export function createApiRoutes({ getSessionStore }) {
       throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
     }
 
-    const records = await listAssignmentsWithCourses({ token: session.accessToken, userId: session.userId })
+    const status = {}
+    const records = await listAssignmentsWithCourses({ status, token: session.accessToken, userId: session.userId })
 
     // 正常使用即续命：作业拉取成功说明会话活着，滑动续期（剩余充足时零写入）
     const slid = slideSessionExpiry(session)
-    if (slid !== session) await store.set(sessionId, slid)
+    if (slid !== session && !await updateSessionIfUnchanged(store, sessionId, session, slid)) {
+      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已退出，请重新登录' })
+    }
 
-    return c.json({ success: true, data: { assignments: records } })
+    return c.json({ success: true, data: { assignments: records, ...status } })
   })
 
   routes.post('/ucloud/assignment/detail', async (c) => {
@@ -119,7 +124,9 @@ export function createApiRoutes({ getSessionStore }) {
 
     const view = await getAssignmentSubmitView({ token: session.accessToken, assignmentId })
     const slid = slideSessionExpiry(session)
-    if (slid !== session) await getSessionStore().set(sessionId, slid)
+    if (slid !== session && !await updateSessionIfUnchanged(getSessionStore(), sessionId, session, slid)) {
+      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已退出，请重新登录' })
+    }
     return c.json({ success: true, data: { submitView: view } })
   })
 
@@ -135,7 +142,9 @@ export function createApiRoutes({ getSessionStore }) {
 
     const attachmentId = await uploadAssignmentAttachment({ token: session.accessToken, request: c.req.raw })
     const slid = slideSessionExpiry(session)
-    if (slid !== session) await store.set(sessionId, slid)
+    if (slid !== session && !await updateSessionIfUnchanged(store, sessionId, session, slid)) {
+      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已退出，请重新登录' })
+    }
     return c.json({ success: true, data: { attachmentId } })
   })
 
@@ -161,7 +170,9 @@ export function createApiRoutes({ getSessionStore }) {
       attachmentIds,
     })
     const slid = slideSessionExpiry(session)
-    if (slid !== session) await store.set(sessionId, slid)
+    if (slid !== session && !await updateSessionIfUnchanged(store, sessionId, session, slid)) {
+      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已退出，请重新登录' })
+    }
     return c.json({ success: true, data: { submitted: true } })
   })
 

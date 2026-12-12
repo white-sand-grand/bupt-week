@@ -9,6 +9,7 @@ export class ApiError extends Error {
     this.name = 'ApiError'
     this.status = status
     this.stage = detail.stage
+    this.upstreamCode = typeof detail.upstreamCode === 'string' ? detail.upstreamCode : ''
     this.body = { success: false, msg: this.message,
       ...(detail.stage ? { stage: detail.stage } : {}),
       ...(typeof detail.code === 'string' ? { code: detail.code } : {}),
@@ -22,27 +23,44 @@ export class ApiError extends Error {
  *  Node 入口的内存打尖（Workers 有自身的请求体限制，Node 没有）。 */
 const MAX_BODY_BYTES = 128 * 1024
 
-/** 读取 JSON 请求体；解析失败时返回空对象，由后续校验给出可读的错误。
- *  体积超限抛 413：有 content-length 先按声明拦，读完再按实长兜一道
- *  （分块发送者可以不声明长度）。 */
+export function limitedBody(request, limit) {
+  const error = new ApiError(413, { stage: 'body-too-large', msg: '请求体太大' })
+  if (Number(request.headers.get('content-length')) > limit) {
+    request.body?.cancel().catch(() => {})
+    throw error
+  }
+  let bytes = 0
+  return request.body?.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      bytes += chunk.byteLength
+      if (bytes > limit) throw error
+      controller.enqueue(chunk)
+    },
+  }))
+}
+
 export async function readJson(request) {
-  const declared = Number(request.headers.get('content-length'))
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
-    throw new ApiError(413, { stage: 'body-too-large', msg: '请求体太大' })
-  }
-  let text
   try {
-    text = await request.text()
-  } catch {
-    return {}
-  }
-  if (text.length > MAX_BODY_BYTES) {
-    throw new ApiError(413, { stage: 'body-too-large', msg: '请求体太大' })
-  }
-  try {
-    const body = JSON.parse(text)
+    const body = await new Response(limitedBody(request, MAX_BODY_BYTES)).json()
     return body && typeof body === 'object' ? body : {}
-  } catch {
+  } catch (error) {
+    if (error instanceof ApiError) throw error
     return {}
+  }
+}
+
+export async function withDeadline(ms, operation) {
+  const controller = new AbortController()
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      reject(new Error('上游请求超时'))
+    }, ms)
+  })
+  try {
+    return await Promise.race([operation(controller.signal), deadline])
+  } finally {
+    clearTimeout(timer)
   }
 }

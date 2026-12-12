@@ -39,9 +39,9 @@ function json(body, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 }
 
-function makeApp({ frontendUrl = '', allowedOrigins = [] } = {}) {
+function makeApp({ frontendUrl = '', allowedOrigins = [], publicBackendOrigin = '' } = {}) {
   const store = new MemorySessionStore()
-  const app = createBackend({ getSessionStore: () => store, allowedOrigins, frontendUrl })
+  const app = createBackend({ getSessionStore: () => store, allowedOrigins, frontendUrl, publicBackendOrigin })
   return { app, store }
 }
 
@@ -444,7 +444,7 @@ test('GET /api/auth/wecom/start：换掉 app.bupt 的 redirect，保留 CAS 的 
   assert.equal(target.host, 'app.bupt.edu.cn')
 })
 
-test('GET /api/auth/wecom/start：反代后面用 X-Forwarded-Proto 拼 https callback', async (t) => {
+test('GET /api/auth/wecom/start：未信任代理时忽略客户端 X-Forwarded-Proto', async (t) => {
   const { app } = makeApp()
   t.mock.method(globalThis, 'fetch', async () => new Response(null, {
     status: 302,
@@ -455,14 +455,14 @@ test('GET /api/auth/wecom/start：反代后面用 X-Forwarded-Proto 拼 https ca
     },
   }))
 
-  // nginx 后面请求 URL 的协议是 http，代理用 X-Forwarded-Proto 告知真实协议。
+  // 默认不信任转发头，客户端不能把回调协议改成 https。
   const response = await app.request('/api/auth/wecom/start', {
     headers: { 'X-Forwarded-Proto': 'https' },
   })
   const target = new URL(response.headers.get('location'))
   assert.equal(
     target.searchParams.get('redirect'),
-    'https://localhost/api/auth/wecom/callback',
+    'http://localhost/api/auth/wecom/callback',
   )
 
   // 非 http/https 的值一律忽略，退回请求 URL 的协议。
@@ -576,7 +576,7 @@ test('GET /api/auth/wecom/start：CAS 连不上时返回可读错误', async (t)
 })
 
 test('wecom/callback：配了 FRONTEND_URL 时跳回它，不依赖 Referer', async (t) => {
-  const { app } = makeApp({ frontendUrl: 'https://example.github.io/BUPT-week/' })
+  const { app } = makeApp({ frontendUrl: 'https://example.github.io/BUPT-week/', publicBackendOrigin: 'https://backend.example' })
   t.mock.method(globalThis, 'fetch', async (url) => {
     if (String(url).includes('client_name=mc-wx')) {
       return new Response(null, {
@@ -593,7 +593,7 @@ test('wecom/callback：配了 FRONTEND_URL 时跳回它，不依赖 Referer', as
 
   // 故意不带 Referer——模拟用户直接在微信里打开 start 地址。
   // state cookie 必须带上且与 query 一致，这是 start→callback 的一次性绑定。
-  const response = await app.request('/api/auth/wecom/callback?code=C&state=S', {
+  const response = await app.request('http://backend.example/api/auth/wecom/callback?code=C&state=S', {
     headers: { Cookie: 'bupt-week-wecom-state=S' },
   })
 

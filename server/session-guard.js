@@ -13,10 +13,27 @@
  */
 export async function deleteSessionIfUnchanged(store, sessionId, snapshot) {
   try {
+    if (typeof store.revokeIfUnchanged === 'function') {
+      await store.revokeIfUnchanged(sessionId, snapshot)
+      return
+    }
     const latest = await store.get(sessionId)
     if (!latest || JSON.stringify(latest) !== JSON.stringify(snapshot)) return
     await store.delete(sessionId)
   } catch {
     // 清理是尽力而为：删不掉不影响 401 的语义
   }
+}
+
+export async function updateSessionIfUnchanged(store, sessionId, snapshot, next) {
+  if (typeof store.setIfUnchanged === 'function') return store.setIfUnchanged(sessionId, snapshot, next)
+  const latest = await store.get(sessionId)
+  if (!latest || JSON.stringify(latest) !== JSON.stringify(snapshot)) return false
+  await store.set(sessionId, next)
+  return true
+}
+
+export async function revokeSession(store, sessionId) {
+  if (typeof store.revoke === 'function') return store.revoke(sessionId)
+  return store.delete(sessionId)
 }

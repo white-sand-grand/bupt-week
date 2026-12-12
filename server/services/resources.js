@@ -1,7 +1,6 @@
 import { ApiError } from '../http.js'
 
 const API_ORIGIN = 'https://apiucloud.bupt.edu.cn'
-const FILE_ORIGIN = 'https://fileucloud.bupt.edu.cn'
 const BUSINESS_AUTH = 'Basic c3dvcmQ6c3dvcmRfc2VjcmV0'
 const TENANT_ID = '000000'
 

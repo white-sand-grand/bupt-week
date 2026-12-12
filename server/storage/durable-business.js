@@ -1,4 +1,4 @@
-import { ApiError } from '../http.js'
+import { ApiError, withDeadline } from '../http.js'
 import { isLive } from './is-live.js'
 import { isLegacyBusinessKey } from './business-records.js'
 import { BusinessService } from '../services/business.js'
@@ -34,7 +34,11 @@ export class BusinessObject {
     try {
       const { action, args } = await request.json()
       const data = await this.service.call(action, args)
-      if (await this.state.storage.getAlarm() === null) await this.state.storage.setAlarm(Date.now() + 3600000)
+      try {
+        if (await this.state.storage.getAlarm() === null) await this.state.storage.setAlarm(Date.now() + 3600000)
+      } catch {
+        console.warn('[business] 清理闹钟设置失败，下次请求重试')
+      }
       return Response.json({ success: true, data })
     } catch (error) {
       if (error instanceof ApiError) return Response.json(error.body, { status: error.status })
@@ -64,20 +68,27 @@ export class BusinessObject {
 }
 
 export class DurableBusinessClient {
-  constructor(namespace) { this.namespace = namespace }
+  constructor(namespace, timeoutMs = 10000) {
+    this.namespace = namespace
+    this.timeoutMs = timeoutMs
+  }
 
   async call(action, args) {
     if (!this.namespace) throw new ApiError(503, { code: 'TEMPORARILY_UNAVAILABLE', msg: '未配置 BUSINESS Durable Object，班级写入尚未启用' })
     const object = this.namespace.get(this.namespace.idFromName('business-v1'))
-    let response
     try {
-      response = await object.fetch('https://business.internal/operation', { method: 'POST',
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, args }) })
-    } catch {
+      return await withDeadline(this.timeoutMs, async (signal) => {
+        const response = await object.fetch('https://business.internal/operation', {
+          method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, args }),
+        })
+        const result = await response.json()
+        if (!response.ok) throw new ApiError(response.status, result)
+        return result.data
+      })
+    } catch (error) {
+      if (error instanceof ApiError) throw error
       throw new ApiError(503, { code: 'TEMPORARILY_UNAVAILABLE', msg: '班级存储暂时不可用，请使用原幂等键重试' })
     }
-    const result = await response.json()
-    if (!response.ok) throw new ApiError(response.status, result)
-    return result.data
   }
 }

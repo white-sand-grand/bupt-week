@@ -56,6 +56,17 @@ test('MemorySessionStore：过期的会话读不到', async () => {
   assert.equal(await store.get('a'), undefined)
 })
 
+test('MemorySessionStore：条件写不会覆盖新快照，撤销墓碑阻止迟到写回', async () => {
+  const store = new MemorySessionStore()
+  const original = makeSession({ accessToken: 'old' })
+  await store.set('sid', original)
+  assert.equal(await store.setIfUnchanged('sid', original, { ...original, accessToken: 'new' }), true)
+  assert.equal(await store.setIfUnchanged('sid', original, { ...original, accessToken: 'late' }), false)
+  assert.equal(await store.revoke('sid'), true)
+  assert.equal(await store.get('sid'), undefined)
+  assert.equal(await store.setIfUnchanged('sid', { ...original, accessToken: 'new' }, { ...original, accessToken: 'revived' }), false)
+})
+
 test('FileSessionStore：跨实例恢复，且文件权限为 0600', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'bupt-week-'))
   const file = join(dir, '.sessions.local')

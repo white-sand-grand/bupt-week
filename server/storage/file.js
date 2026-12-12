@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path'
 import { isLive } from './is-live.js'
 import { businessRecords } from './business-records.js'
 
+const isRevoked = (value) => value?.kind === 'revoked'
+
 /**
  * Node 单实例文件存储：每个键一个文件，异步原子替换，不随全库大小放大写入。
  * 旧 .sessions.local JSON 在首次访问时迁移到 .sessions.local.d/。
@@ -87,6 +89,7 @@ export class FileSessionStore {
         if (error.code === 'ENOENT') return undefined
         throw error
       }
+      if (isRevoked(session)) return undefined
       if (isLive(session)) return session
       await unlink(file)
       return undefined
@@ -95,6 +98,12 @@ export class FileSessionStore {
 
   async set(id, session) {
     return this.run(id, async (file) => {
+      try {
+        const current = JSON.parse(await readFile(file, 'utf8'))
+        if (isRevoked(current) && session.kind !== 'byrdocs') return undefined
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+      }
       await this.write(file, JSON.stringify(session))
       return session
     })
@@ -110,6 +119,42 @@ export class FileSessionStore {
         if (error.code === 'ENOENT') return false
         throw error
       }
+    })
+  }
+
+  async setIfUnchanged(id, expected, session) {
+    if (typeof id !== 'string') return false
+    return this.run(id, async (file) => {
+      let current
+      try { current = JSON.parse(await readFile(file, 'utf8')) } catch (error) {
+        if (error.code === 'ENOENT') return false
+        throw error
+      }
+      if (!current || isRevoked(current) || JSON.stringify(current) !== JSON.stringify(expected)) return false
+      await this.write(file, JSON.stringify(session))
+      return true
+    })
+  }
+
+  async revoke(id, ttlMs = 24 * 3600000) {
+    if (typeof id !== 'string') return false
+    return this.run(id, async (file) => {
+      await this.write(file, JSON.stringify({ kind: 'revoked', expiresAt: Date.now() + ttlMs }))
+      return true
+    })
+  }
+
+  async revokeIfUnchanged(id, expected, ttlMs = 24 * 3600000) {
+    if (typeof id !== 'string') return false
+    return this.run(id, async (file) => {
+      let current
+      try { current = JSON.parse(await readFile(file, 'utf8')) } catch (error) {
+        if (error.code === 'ENOENT') return false
+        throw error
+      }
+      if (!current || isRevoked(current) || JSON.stringify(current) !== JSON.stringify(expected)) return false
+      await this.write(file, JSON.stringify({ kind: 'revoked', expiresAt: Date.now() + ttlMs }))
+      return true
     })
   }
 }

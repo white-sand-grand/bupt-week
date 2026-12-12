@@ -1,11 +1,11 @@
 import { Hono } from 'hono'
-import { ApiError, readJson } from '../http.js'
+import { ApiError, readJson, withDeadline } from '../http.js'
 import { CAS_CLIENTS, casAuthenticate, casClientRedirect, mergeCookies } from '../services/cas.js'
 import { getUserInfo, loginUcloudWithTicket, refreshAccessToken } from '../services/ucloud.js'
 import { loginJwgl, loginJwglWithTicket, validateJwglSession } from '../services/jwgl.js'
 import { loginJwglweixin, validateWeixinSession } from '../services/jwglweixin.js'
 import { createLoginRateLimiter, createRequestRateLimiter } from '../rate-limit.js'
-import { deleteSessionIfUnchanged } from '../session-guard.js'
+import { deleteSessionIfUnchanged, revokeSession, updateSessionIfUnchanged } from '../session-guard.js'
 import { withUserAgent } from '../user-agent.js'
 import { byrdocsSessionKey, loginByrdocs, saveByrdocsSession } from '../services/byrdocs.js'
 
@@ -63,13 +63,6 @@ export function slideSessionExpiry(session) {
  * @returns {Promise<object|null>} 续期后的会话；彻底失效返回 null
  */
 async function renewUcloudSession(session) {
-  try {
-    await getUserInfo(session.accessToken)
-    return session
-  } catch (error) {
-    if (error.status !== 401) throw error
-  }
-
   if (!session.refreshToken) return null
 
   try {
@@ -77,8 +70,9 @@ async function renewUcloudSession(session) {
     // 换到新 token 后必须真调一次接口确认可用，否则只是把错误推迟到下一步
     await getUserInfo(token.access_token)
     return { ...session, accessToken: token.access_token, refreshToken: token.refresh_token || session.refreshToken }
-  } catch {
-    return null
+  } catch (error) {
+    if (error.status === 401) return null
+    throw error
   }
 }
 
@@ -179,18 +173,7 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
 
   routes.post('/auth/login', limitLogin(async (c) => {
     const { username, password } = await readJson(c.req.raw)
-    // BYR 认证只依赖同一次输入的学号密码，与学校登录并行跑：第三方慢或挂时
-    // 不再拖长每个用户的登录（串行时两条上游请求最多多等 30 秒）。
-    // 学校登录失败（密码错）时 BYR 的结果直接丢弃；独立服务失败不阻断学校登录，
-    // 密码仍只在这次请求的内存中使用。
-    const [{ ucloud, jwgl, jwglVia, jwglMessage, jwglPasswordNeeded }, byrdocs] = await Promise.all([
-      loginBothSystems({ username, password }),
-      loginByrdocs({ username, password }).then(
-        (token) => ({ token }),
-        () => ({ token: '', message: 'BYR Docs 暂未连接，可在添加源页补充连接；课表和作业不受影响' }),
-      ),
-    ])
-
+    const { ucloud, jwgl, jwglVia, jwglMessage, jwglPasswordNeeded } = await loginBothSystems({ username, password })
     const store = getSessionStore()
     const ucloudSessionId = newSessionId()
 
@@ -200,7 +183,7 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
       createdAt: Date.now(),
       expiresAt: expiresAt(),
     })
-    if (byrdocs.token) await saveByrdocsSession(store, ucloudSessionId, byrdocs.token)
+
 
     // 教务侧降级（jwgl 为 null）时不建会话。凭证形态按数据源分两种：
     // jwglweixin（token）/ jwgl（Cookie 罐），消费方按 kind 分流。
@@ -213,7 +196,19 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
         username,
         createdAt: Date.now(),
         expiresAt: expiresAt(),
+      }).catch(async () => {
+        await revokeSession(store, ucloudSessionId)
+        throw new ApiError(503, '教务会话保存失败，请重试')
       })
+    }
+
+    const byrdocs = {}
+    try {
+      const token = await withDeadline(3000, () => loginByrdocs({ username, password }))
+      await saveByrdocsSession(store, ucloudSessionId, token)
+      byrdocs.token = token
+    } catch {
+      byrdocs.message = 'BYR Docs 暂未连接，可在添加源页补充连接；课表和作业不受影响'
     }
 
     return c.json({
@@ -248,6 +243,7 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
     })
   }))
 
+  const probes = new Map()
   routes.post('/ucloud/session', async (c) => {
     const { sessionId } = await readJson(c.req.raw)
     const store = getSessionStore()
@@ -257,16 +253,40 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
       throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
     }
 
-    const renewed = await renewUcloudSession(session)
-    if (!renewed) {
-      // 并发探活守卫：refresh token 轮换后，手里的旧快照必然失败；若照删，
-      // 会把并发兄弟请求刚续期回写的新会话连带删掉（强制登出）
-      await deleteSessionIfUnchanged(store, sessionId, session)
+    async function persist(snapshot, next) {
+      const slid = slideSessionExpiry(next)
+      if (slid === snapshot) return slid
+      try {
+        if (await updateSessionIfUnchanged(store, sessionId, snapshot, slid)) return slid
+        const latest = await store.get(sessionId)
+        if (latest?.kind === 'ucloud') return latest
+      } catch {
+        throw new ApiError(503, { stage: 'oauth-refresh-persist', msg: '续期保存失败，请稍后重试' })
+      }
+      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已退出，请重新登录' })
+    }
+
+    async function refresh() {
+      const latest = await store.get(sessionId)
+      if (!latest) throw new ApiError(401, '云邮登录已退出，请重新登录')
+      if (latest.accessToken !== session.accessToken) return latest
+      const renewed = await renewUcloudSession(latest)
+      if (renewed) return persist(latest, renewed)
+      await deleteSessionIfUnchanged(store, sessionId, latest)
       throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
     }
-    // token 续期与滑动续期合并成至多一次回写（都是换 expiresAt/凭证后 set）
-    const slid = slideSessionExpiry(renewed)
-    if (slid !== session) await store.set(sessionId, slid)
+
+    let slid
+    try {
+      await getUserInfo(session.accessToken)
+    } catch (error) {
+      if (error.status !== 401) throw error
+      if (!probes.has(sessionId)) {
+        probes.set(sessionId, refresh().finally(() => probes.delete(sessionId)))
+      }
+      slid = await probes.get(sessionId)
+    }
+    slid ??= await persist(session, session)
 
     return c.json({
       success: true,
@@ -287,8 +307,8 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
     // 同库，会被整键抹掉。删不存在的键保持幂等成功。
     const session = typeof sessionId === 'string' ? await store.get(sessionId) : null
     if (session?.kind === 'ucloud') {
-      await store.delete(sessionId)
-      await store.delete(byrdocsSessionKey(sessionId))
+      await revokeSession(store, sessionId)
+      await revokeSession(store, byrdocsSessionKey(sessionId))
     }
     return c.json({ success: true })
   })
@@ -328,7 +348,9 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
         throw error
       }
       const slid = slideSessionExpiry(session)
-      if (slid !== session) await store.set(sessionId, slid)
+      if (slid !== session && !await updateSessionIfUnchanged(store, sessionId, session, slid)) {
+        throw new ApiError(401, { stage: 'jwgl-auth', msg: '教务登录已退出，请重新登录' })
+      }
       return c.json({
         success: true,
         data: { sessionId, username: session.username, expiresAt: slid.expiresAt },
@@ -345,7 +367,9 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
 
     // Cookie 刷新与滑动续期合并成至多一次回写
     const slid = slideSessionExpiry(cookies !== session.cookies ? { ...session, cookies } : session)
-    if (slid !== session) await store.set(sessionId, slid)
+    if (slid !== session && !await updateSessionIfUnchanged(store, sessionId, session, slid)) {
+      throw new ApiError(401, { stage: 'jwgl-auth', msg: '教务登录已退出，请重新登录' })
+    }
 
     return c.json({
       success: true,
@@ -390,7 +414,7 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
     const store = getSessionStore()
     // 同 /ucloud/logout：只删 kind 匹配的教务会话，不给匿名删任意键的口子
     const session = typeof sessionId === 'string' ? await store.get(sessionId) : null
-    if (session?.kind === 'jwgl' || session?.kind === 'jwglweixin') await store.delete(sessionId)
+    if (session?.kind === 'jwgl' || session?.kind === 'jwglweixin') await revokeSession(store, sessionId)
     return c.json({ success: true })
   })
 
@@ -429,7 +453,7 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
     }
 
     const target = new URL(redirectUrl)
-    target.searchParams.set('redirect', `${backendOrigin(c)}/api/auth/wecom/callback`)
+    target.searchParams.set('redirect', `${c.get('backendOrigin')}/api/auth/wecom/callback`)
 
     const response = c.redirect(target.toString())
 
@@ -542,20 +566,6 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
   })
 
   return routes
-}
-
-/**
- * 从请求反推本站来源（不带尾斜杠），用于拼 callback 的绝对地址。
- *
- * 反向代理（nginx / Cloudflare Tunnel）后面，请求 URL 的协议恒为 http，
- * 必须优先采用代理覆写的 X-Forwarded-Proto；只接受 http/https 两个值，
- * 其余一律忽略。Workers 上 URL 本身就是 https，没有该头也不受影响。
- */
-function backendOrigin(c) {
-  const url = new URL(c.req.url)
-  const forwarded = (c.req.header('x-forwarded-proto') || '').trim().toLowerCase()
-  const protocol = forwarded === 'http' || forwarded === 'https' ? forwarded : url.protocol.replace(':', '')
-  return `${protocol}://${url.host}`
 }
 
 /**

@@ -22,43 +22,96 @@ export class KvSessionStore {
     if (!kv) throw new Error('KvSessionStore 需要 KV namespace 绑定')
     this.kv = kv
     this.cache = new MemorySessionStore()
+    this.pending = new Map()
+  }
+
+  run(id, operation) {
+    const previous = this.pending.get(id) || Promise.resolve()
+    const task = previous.catch(() => {}).then(operation)
+    this.pending.set(id, task)
+    task.then(() => { if (this.pending.get(id) === task) this.pending.delete(id) }, () => { if (this.pending.get(id) === task) this.pending.delete(id) })
+    return task
   }
 
   async get(id) {
     if (typeof id !== 'string') return undefined
-    const cached = await this.cache.get(id)
-    if (cached) return cached
-
-    const raw = await this.kv.get(id)
-    if (!raw) return undefined
-
-    let session
-    try {
-      session = JSON.parse(raw)
-    } catch {
-      await this.kv.delete(id)
-      return undefined
-    }
-    if (!isLive(session)) {
-      await this.kv.delete(id)
-      return undefined
-    }
-    await this.cache.set(id, session)
-    return session
+    return this.run(id, async () => {
+      const cached = await this.cache.get(id)
+      if (cached) return cached
+      const raw = await this.kv.get(id)
+      if (!raw) return undefined
+      let session
+      try { session = JSON.parse(raw) } catch { await this.kv.delete(id); return undefined }
+      if (session?.kind === 'revoked') return undefined
+      if (!isLive(session)) { await this.kv.delete(id); return undefined }
+      await this.cache.set(id, session)
+      return session
+    })
   }
 
   async set(id, session) {
     if (typeof id !== 'string') return undefined
-    await this.cache.set(id, session)
-    const ttl = Math.max(1, Math.ceil((session.expiresAt - Date.now()) / 1000))
-    await this.kv.put(id, JSON.stringify(session), { expirationTtl: ttl })
-    return session
+    return this.run(id, async () => {
+      if (this.cache.map.get(id)?.kind === 'revoked' && session.kind !== 'byrdocs') return undefined
+      const current = await this.cache.get(id)
+      await this.cache.set(id, session)
+      const ttl = Math.max(1, Math.ceil((session.expiresAt - Date.now()) / 1000))
+      await this.kv.put(id, JSON.stringify(session), { expirationTtl: ttl })
+      return session
+    })
   }
 
   async delete(id) {
     if (typeof id !== 'string') return false
-    await this.cache.delete(id)
-    await this.kv.delete(id)
-    return true
+    return this.run(id, async () => {
+      await this.cache.delete(id)
+      await this.kv.delete(id)
+      return true
+    })
+  }
+
+  async setIfUnchanged(id, expected, session) {
+    if (typeof id !== 'string') return false
+    return this.run(id, async () => {
+      let current = await this.cache.get(id)
+      if (!current) {
+        const raw = await this.kv.get(id)
+        if (raw) {
+          try { current = JSON.parse(raw) } catch { current = undefined }
+        }
+      }
+      if (!current || JSON.stringify(current) !== JSON.stringify(expected)) return false
+      await this.cache.set(id, session)
+      const ttl = Math.max(1, Math.ceil((session.expiresAt - Date.now()) / 1000))
+      await this.kv.put(id, JSON.stringify(session), { expirationTtl: ttl })
+      return true
+    })
+  }
+
+  async revoke(id, ttlMs = 24 * 3600000) {
+    if (typeof id !== 'string') return false
+    return this.run(id, async () => {
+      await this.cache.set(id, { kind: 'revoked', expiresAt: Date.now() + ttlMs })
+      await this.kv.put(id, JSON.stringify({ kind: 'revoked', expiresAt: Date.now() + ttlMs }), { expirationTtl: Math.ceil(ttlMs / 1000) })
+      return true
+    })
+  }
+
+  async revokeIfUnchanged(id, expected, ttlMs = 24 * 3600000) {
+    if (typeof id !== 'string') return false
+    return this.run(id, async () => {
+      let current = await this.cache.get(id)
+      if (!current) {
+        const raw = await this.kv.get(id)
+        if (raw) {
+          try { current = JSON.parse(raw) } catch { current = undefined }
+        }
+      }
+      if (!current || JSON.stringify(current) !== JSON.stringify(expected)) return false
+      const revoked = { kind: 'revoked', expiresAt: Date.now() + ttlMs }
+      await this.cache.set(id, revoked)
+      await this.kv.put(id, JSON.stringify(revoked), { expirationTtl: Math.ceil(ttlMs / 1000) })
+      return true
+    })
   }
 }

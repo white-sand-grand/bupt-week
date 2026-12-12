@@ -1,4 +1,4 @@
-import { ApiError } from '../http.js'
+import { ApiError, limitedBody, withDeadline } from '../http.js'
 
 const API_ORIGIN = 'https://apiucloud.bupt.edu.cn'
 const BUSINESS_AUTH = 'Basic c3dvcmQ6c3dvcmRfc2VjcmV0'
@@ -27,8 +27,10 @@ async function requestJson(url, options, { stage, what }, fetchImpl = fetch) {
   let response
   let body
   try {
-    response = await fetchImpl(url, options)
-    body = await response.json().catch(() => null)
+    await withDeadline(url.includes('submit-view') ? 15000 : 25000, async (signal) => {
+      response = await fetchImpl(url, { ...options, signal })
+      body = await response.json().catch(() => null)
+    })
     if (response.status === 401) {
       // access_token 约 2 小时过期。这里报 401 让前端引导重新登录，
       // 而不是当成上游故障报 502。
@@ -52,24 +54,29 @@ async function requestJson(url, options, { stage, what }, fetchImpl = fetch) {
  * 全量作业列表（不传 siteId 即全部课程，前端自己分组）。
  * @returns {Promise<Array>} records 原样透传——分级/排序是前端的职责（薄后端）
  */
-export async function listAssignments({ token, fetchImpl = fetch }) {
+export async function listAssignments({ token, siteId, fetchImpl = fetch }) {
   if (!token) {
     throw new ApiError(401, { stage: 'ucloud-auth', msg: '请先登录云邮' })
   }
 
-  const body = await requestJson(
-    `${API_ORIGIN}/ykt-site/work/student/list`,
-    {
-      method: 'POST',
-      headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ current: 1, size: 100 }),
-    },
-    { stage: 'ucloud-assignments', what: '获取作业列表' },
-    fetchImpl,
-  )
-
-  const records = Array.isArray(body?.data?.records) ? body.data.records : []
-  return records
+  const records = []
+  for (let current = 1; current <= 40; current++) {
+    const { data } = await requestJson(
+      API_ORIGIN + '/ykt-site/work/student/list',
+      {
+        method: 'POST',
+        headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current, size: 100, siteId }),
+      },
+      { stage: 'ucloud-assignments', what: '获取作业列表' },
+      fetchImpl,
+    )
+    if (!Array.isArray(data?.records)) break
+    records.push(...data.records)
+    if (data.total == null ? data.records.length < 100 : records.length >= Number(data.total)) return records
+    if (!data.records.length) break
+  }
+  throw new ApiError(502, { stage: 'ucloud-assignments', msg: '作业分页不完整，请稍后刷新' })
 }
 
 /**
@@ -111,48 +118,44 @@ export async function listCourses({ token, userId, fetchImpl = fetch }) {
  * siteId/siteName 回填到全量记录上。课程映射失败不致命——退化为无课程名，
  * 和旧行为一致。
  */
-export async function listAssignmentsWithCourses({ token, userId, fetchImpl = fetch }) {
-  const records = await listAssignments({ token, fetchImpl })
-
-  let courses = []
+export async function listAssignmentsWithCourses({ token, userId, fetchImpl = fetch, status = {} }) {
+  let remaining = 40
+  function budgetedFetch(...args) {
+    if (remaining <= 0) throw new ApiError(502, '作业请求次数超限')
+    remaining--
+    return fetchImpl(...args)
+  }
+  const records = await listAssignments({ token, fetchImpl: budgetedFetch })
+  let courses
   try {
-    courses = await listCourses({ token, userId, fetchImpl })
+    courses = await listCourses({ token, userId, fetchImpl: budgetedFetch })
   } catch {
+    status.degraded = true
     return records
   }
-  if (!courses.length) return records
-
-  // 逐课程并发拉，单课程失败只丢那一门的名字
-  const tagged = await Promise.allSettled(
-    courses.map((course) =>
-      requestJson(
-        `${API_ORIGIN}/ykt-site/work/student/list`,
-        {
-          method: 'POST',
-          headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ current: 1, size: 100, siteId: course.id }),
-        },
-        { stage: 'ucloud-assignments', what: '获取课程作业' },
-        fetchImpl,
-      ).then((body) => ({
-        course,
-        items: Array.isArray(body?.data?.records) ? body.data.records : [],
-      })),
-    ),
-  )
-
-  const byId = new Map(records.map((record) => [String(record.id ?? ''), record]))
-  for (const settled of tagged) {
-    if (settled.status !== 'fulfilled') continue
-    const { course, items } = settled.value
-    for (const item of items) {
-      const record = byId.get(String(item.id ?? ''))
-      if (record && !record.siteId) {
-        record.siteId = course.id
-        record.siteName = course.name
+  const byId = new Map(records.map(record => [String(record.id), record]))
+  const queue = courses.values()
+  async function fillCourses() {
+    for (const course of queue) {
+      if (!remaining) {
+        status.degraded = true
+        return
+      }
+      try {
+        const items = await listAssignments({ token, siteId: course.id, fetchImpl: budgetedFetch })
+        for (const item of items) {
+          const record = byId.get(String(item.id))
+          if (record && !record.siteId) {
+            record.siteId = course.id
+            record.siteName = course.name
+          }
+        }
+      } catch {
+        status.degraded = true
       }
     }
   }
+  await Promise.all(Array.from({ length: Math.min(4, courses.length) }, fillCourses))
   return records
 }
 
@@ -229,8 +232,7 @@ export async function uploadAssignmentAttachment({ token, request, fetchImpl = f
     throw new ApiError(400, { stage: 'ucloud-assignment-upload', msg: '附件请求格式无效，请重新选择文件' })
   }
 
-  const headers = new Headers(request.headers)
-  for (const name of ['host', 'origin', 'referer', 'cookie', 'x-bupt-session-id']) headers.delete(name)
+  const headers = new Headers({ 'Content-Type': contentType })
   headers.set('Blade-Auth', token)
   headers.set('Authorization', BUSINESS_AUTH)
   headers.set('Tenant-Id', TENANT_ID)
@@ -242,12 +244,14 @@ export async function uploadAssignmentAttachment({ token, request, fetchImpl = f
     response = await fetchImpl(UPLOAD_URL, {
       method: 'POST',
       headers,
-      body: request.body,
+      body: limitedBody(request, 100_000_000),
       duplex: 'half',
       redirect: 'manual',
       signal: request.signal,
     })
-  } catch {
+  } catch (error) {
+    if (error instanceof ApiError) throw error
+    if (error.cause instanceof ApiError) throw error.cause
     throw new ApiError(502, { stage: 'ucloud-assignment-upload', msg: '附件上传连接中断，请检查网络后重试' })
   }
 

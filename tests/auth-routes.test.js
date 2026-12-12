@@ -401,7 +401,7 @@ test('对抗：logout 只删自己 kind 的会话键，不能当匿名删任意�
   assert.equal(await store.get('sid'), undefined, 'ucloud 会话应被登出')
 })
 
-test('对抗：并发探活时，迟到的续期失败不能删掉兄弟请求刚续活的会话', async (t) => {
+test('对抗：并发探活时，迟到的探活复用已刷新的会话', async (t) => {
   const { app, store } = makeApp()
   const now = Date.now()
   // 剩余 1 天（< 6 天）→ 续期成功方必然回写滑动后的新会话
@@ -452,9 +452,9 @@ test('对抗：并发探活时，迟到的续期失败不能删掉兄弟请求�
   // A 后进门（读到的仍是旧快照——B 还没写）：探测旧 token 401 → 刷新成功 → 回写新会话
   const a = await post(app, '/api/ucloud/session', { sessionId: 'sid' })
   assert.equal(a.status, 200, 'A 应续期成功')
-  // 放 B：旧 token 401、旧 rt 刷新被拒 → 401，但不得删 A 刚写回的会话
   releaseProbe()
-  assert.equal((await b).status, 401)
+  assert.equal((await b).status, 200)
+  assert.equal(refreshCalls, 1)
 
   const stored = await store.get('sid')
   assert.ok(stored, '并发兄弟的迟到失败不能把刚续期的会话连带删掉')

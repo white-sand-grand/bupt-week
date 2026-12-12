@@ -54,6 +54,7 @@ async function postToken(body, fetchImpl) {
   if (!response.ok || !payload?.access_token) {
     throw new ApiError(response.status === 401 ? 401 : 502, {
       stage: 'oauth-token',
+      upstreamCode: payload?.error || (/invalid.?grant|expired|过期|consumed|已使用/i.test(String(payload?.error_description || payload?.msg || '')) ? 'invalid_grant' : ''),
       msg: payload?.error_description || payload?.msg || '换取云邮凭证失败',
     })
   }
@@ -69,9 +70,10 @@ export async function refreshAccessToken(refreshToken, fetchImpl = fetch) {
   try {
     return await postToken({ grant_type: 'refresh_token', refresh_token: refreshToken }, fetchImpl)
   } catch (error) {
-    if (error instanceof ApiError) {
+    if (error instanceof ApiError && (error.status === 401 || error.upstreamCode === 'invalid_grant')) {
       throw new ApiError(401, { stage: 'oauth-refresh', msg: error.message })
     }
+    if (error instanceof ApiError) throw new ApiError(502, { stage: 'oauth-refresh', msg: error.message })
     throw error
   }
 }

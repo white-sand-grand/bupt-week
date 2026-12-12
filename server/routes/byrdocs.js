@@ -3,6 +3,7 @@ import { ApiError, readJson } from '../http.js'
 import { createLoginRateLimiter, createRequestRateLimiter } from '../rate-limit.js'
 import { isAdmitted } from '../admission.js'
 import { byrdocsSessionKey, downloadByrdocs, loginByrdocs, saveByrdocsSession, searchByrdocs } from '../services/byrdocs.js'
+import { revokeSession } from '../session-guard.js'
 
 export function createByrdocsRoutes({ getSessionStore, allowedOrigins = [] }) {
   const routes = new Hono()
@@ -12,8 +13,7 @@ export function createByrdocsRoutes({ getSessionStore, allowedOrigins = [] }) {
   const limitSearch = createRequestRateLimiter({ maxRequests: 30, windowMs: 60_000 })
 
   function admit(c) {
-    const own = new URL(c.req.url)
-    if (!isAdmitted(c.req.raw, allowedOrigins, `${own.protocol}//${own.host}`)) {
+    if (!isAdmitted(c.req.raw, allowedOrigins, c.get('localDevelopment'))) {
       throw new ApiError(403, '来源不在白名单内，拒绝代理该请求')
     }
   }
@@ -62,7 +62,7 @@ export function createByrdocsRoutes({ getSessionStore, allowedOrigins = [] }) {
       // 只清理失效的 ByrDocs 凭证，不清云邮；并发重连成功的凭证不能被旧失败覆盖。
       if (error.status === 401) {
         const current = await store.get(byrdocsSessionKey(sessionId))
-        if (current?.token === byrdocs.token) await store.delete(byrdocsSessionKey(sessionId))
+        if (current?.token === byrdocs.token) await revokeSession(store, byrdocsSessionKey(sessionId))
       }
       throw error
     }
