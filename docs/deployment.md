@@ -24,8 +24,8 @@ https://<你的域名>/file/**   ← 课件/附件流式代理
   备份必须加密或仅 root 可读
 - 反代：透传 `Host $host`、`X-Forwarded-Proto`、`X-Real-IP $remote_addr`；
   隧道回环来源固定 https，局域网直连按 `$scheme`；真实 IP 头只信任回环来源写入的值
-- 对外：独立 Cloudflare Tunnel（本地 ingress 文件），**不要复用 dashboard 远程托管的
-  共享隧道**——那种隧道的本地 config.yml ingress 会被远程配置覆盖
+- 对外：独立 Cloudflare Tunnel（本地 ingress 文件，可部署在稳定中继机），
+  **不要复用 dashboard 远程托管的共享隧道**——那种隧道的本地 config.yml ingress 会被远程配置覆盖
 - 环境变量：`NODE_ENV=production`、`HOST=127.0.0.1`、`TRUST_PROXY=1`、
   `PUBLIC_BACKEND_ORIGIN=https://<你的域名>`、`CORS_ORIGINS`、`FRONTEND_URL`；
   可选 `NODE_OPTIONS=--dns-result-order=ipv4first`
@@ -41,6 +41,20 @@ https://<你的域名>/file/**   ← 课件/附件流式代理
   换端口要同步调整，否则 `bind() Permission denied`
 
 Workers / Pages 部署方式仍保留为备用（见下文），但 `*.workers.dev` 在国内不可达。
+
+### 稳定中继形态
+
+当源站机的国际出口不稳定时，可把 `cloudflared` 放到另一台**无公网 IP 也可**、但能同时访问
+Cloudflare 和源站内网地址的机器上：
+
+```
+用户 -> Cloudflare -> 中继机 cloudflared -> 内网 nginx:8443 -> Node
+```
+
+- 中继机只需要出站 TCP 7844 到 Cloudflare，以及到源站 `8443` 的内网访问。
+- 先新增中继 connector 做 canary，确认公网成功率和连接日志稳定后，再停用源站机上的 connector。
+- Tunnel 凭证与 ingress 文件只放服务器，权限 `0600`，不要提交仓库。
+- 回滚时重新启用源站机 connector；不要同时让两条不稳定链路长期分摊流量。
 
 ### 后端 origin、Host 与可信代理（A1）
 
