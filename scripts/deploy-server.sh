@@ -27,6 +27,7 @@ tar czf - server scripts/with-env-proxy.mjs package.json package-lock.json dist 
     mv $REMOTE $REMOTE.old
     mv $REMOTE.new $REMOTE
     chown -R root:root $REMOTE
+    chmod -R go-w $REMOTE
     if ! systemctl restart bupt-week; then
       echo '新版本重启失败，准备回滚' >&2
     fi
