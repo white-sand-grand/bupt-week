@@ -12,16 +12,40 @@ import {
   uploadAssignmentAttachment,
 } from '../services/assignments.js'
 import { listCoursewareTree } from '../services/courseware.js'
-import { slideSessionExpiry } from './auth.js'
-import { deleteSessionIfUnchanged, updateSessionIfUnchanged } from '../session-guard.js'
+import { createSubmissionIntentManager } from '../services/submission-intents.js'
+import { slideSessionExpiry } from '../session-policy.js'
+import { deleteSessionIfUnchanged, persistSession, activeSessionFromUpdate } from '../session-guard.js'
+import { markDegraded } from '../log-redact.js'
 
 /**
  * 本站自己的业务接口。
  *
  * 约定：sessionId 走请求体，不放在 query 里——query 会进访问日志和 Referer。
  */
-export function createApiRoutes({ getSessionStore }) {
+export function createApiRoutes({ getSessionStore, ucloudSessions, submissionIntents = null }) {
   const routes = new Hono()
+  const intentManager = submissionIntents || createSubmissionIntentManager({ getSessionStore })
+
+  /**
+   * 幂等读接口的 401 重试：最多刷新并重放一次，使用刷新后的新快照。
+   * 非幂等接口（上传/提交）不得走这里。
+   */
+  async function retryOnUcloud401(sessionId, session, operation) {
+    try {
+      return { session, value: await operation(session) }
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 401 || error.stage !== 'ucloud-auth') {
+        throw error
+      }
+      const refreshed = await ucloudSessions.refresh(sessionId, { failedAccessToken: session.accessToken })
+      if (refreshed.error) throw refreshed.error
+      if (!refreshed.session) {
+        throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
+      }
+      // 只重放一次；若再次 401 直接抛出，不再次刷新。
+      return { session: refreshed.session, value: await operation(refreshed.session) }
+    }
+  }
 
   routes.post('/ucloud/resource/download', async (c) => {
     const { sessionId, resourceId } = await readJson(c.req.raw)
@@ -31,10 +55,9 @@ export function createApiRoutes({ getSessionStore }) {
       throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
     }
 
-    const fileUrl = await resolveResourceDownload({
-      token: session.accessToken,
-      resourceId,
-    })
+    const { value: fileUrl } = await retryOnUcloud401(sessionId, session, (current) =>
+      resolveResourceDownload({ token: current.accessToken, resourceId }),
+    )
 
     return c.json({ success: true, data: { fileUrl } })
   })
@@ -73,10 +96,13 @@ export function createApiRoutes({ getSessionStore }) {
       throw error
     }
 
-    if (result.cookies !== session.cookies) {
-      if (!await updateSessionIfUnchanged(store, sessionId, session, { ...session, cookies: result.cookies })) {
-        throw new ApiError(401, { stage: 'jwgl-auth', msg: '教务登录已退出，请重新登录' })
-      }
+    if (result.cookies !== session.cookies || slideSessionExpiry(session) !== session) {
+      const updated = await persistSession(store, sessionId, session, (current) => {
+        if (current.cookies !== session.cookies) return slideSessionExpiry(current)
+        const withCookies = result.cookies !== current.cookies ? { ...current, cookies: result.cookies } : current
+        return slideSessionExpiry(withCookies)
+      })
+      activeSessionFromUpdate(updated, { stage: 'jwgl-auth', goneMsg: '教务登录已退出，请重新登录' })
     }
 
     return c.json({ success: true, data: { timetable: result.timetable } })
@@ -92,12 +118,17 @@ export function createApiRoutes({ getSessionStore }) {
     }
 
     const status = {}
-    const records = await listAssignmentsWithCourses({ status, token: session.accessToken, userId: session.userId })
+    const { session: active, value: records } = await retryOnUcloud401(sessionId, session, (current) => {
+      for (const key of Object.keys(status)) delete status[key]
+      return listAssignmentsWithCourses({ status, token: current.accessToken, userId: current.userId })
+    })
+    if (status.degraded) markDegraded(c, status.degraded.reason, 'ucloud-assignments')
 
     // 正常使用即续命：作业拉取成功说明会话活着，滑动续期（剩余充足时零写入）
-    const slid = slideSessionExpiry(session)
-    if (slid !== session && !await updateSessionIfUnchanged(store, sessionId, session, slid)) {
-      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已退出，请重新登录' })
+    const slid = slideSessionExpiry(active)
+    if (slid !== active) {
+      const updated = await persistSession(store, sessionId, active, slideSessionExpiry)
+      activeSessionFromUpdate(updated, { stage: 'ucloud-auth', goneMsg: '云邮登录已退出，请重新登录' })
     }
 
     return c.json({ success: true, data: { assignments: records, ...status } })
@@ -111,21 +142,27 @@ export function createApiRoutes({ getSessionStore }) {
       throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
     }
 
-    const detail = await getAssignmentDetail({ token: session.accessToken, userId: session.userId, assignmentId })
+    const { value: detail } = await retryOnUcloud401(sessionId, session, (current) =>
+      getAssignmentDetail({ token: current.accessToken, userId: current.userId, assignmentId }),
+    )
     return c.json({ success: true, data: detail })
   })
 
   routes.post('/ucloud/assignment/submit-view', async (c) => {
     const { sessionId, assignmentId } = await readJson(c.req.raw)
-    const session = await getSessionStore().get(sessionId)
+    const store = getSessionStore()
+    const session = await store.get(sessionId)
     if (!session || session.kind !== 'ucloud') {
       throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
     }
 
-    const view = await getAssignmentSubmitView({ token: session.accessToken, assignmentId })
-    const slid = slideSessionExpiry(session)
-    if (slid !== session && !await updateSessionIfUnchanged(getSessionStore(), sessionId, session, slid)) {
-      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已退出，请重新登录' })
+    const { session: active, value: view } = await retryOnUcloud401(sessionId, session, (current) =>
+      getAssignmentSubmitView({ token: current.accessToken, assignmentId }),
+    )
+    const slid = slideSessionExpiry(active)
+    if (slid !== active) {
+      const updated = await persistSession(store, sessionId, active, slideSessionExpiry)
+      activeSessionFromUpdate(updated, { stage: 'ucloud-auth', goneMsg: '云邮登录已退出，请重新登录' })
     }
     return c.json({ success: true, data: { submitView: view } })
   })
@@ -142,9 +179,8 @@ export function createApiRoutes({ getSessionStore }) {
 
     const attachmentId = await uploadAssignmentAttachment({ token: session.accessToken, request: c.req.raw })
     const slid = slideSessionExpiry(session)
-    if (slid !== session && !await updateSessionIfUnchanged(store, sessionId, session, slid)) {
-      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已退出，请重新登录' })
-    }
+    // 附件已经传到学校：续期保存失败不能把成功结果改写成 401，否则用户重试会重复上传。
+    if (slid !== session) await persistSession(store, sessionId, session, slideSessionExpiry)
     return c.json({ success: true, data: { attachmentId } })
   })
 
@@ -155,6 +191,10 @@ export function createApiRoutes({ getSessionStore }) {
     if (!session || session.kind !== 'ucloud') {
       throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
     }
+    // 互斥键必须用服务端会话里的 userId；缺失直接拒绝，不退回 sessionId。
+    if (!session.userId) {
+      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮用户信息缺失，请重新登录' })
+    }
     if (!assignmentId) throw new ApiError(400, '缺少作业 ID')
     if (typeof content !== 'string') throw new ApiError(400, '提交内容格式无效')
     if (!Array.isArray(attachmentIds) || attachmentIds.length > 100
@@ -162,17 +202,23 @@ export function createApiRoutes({ getSessionStore }) {
       throw new ApiError(400, '附件列表格式无效')
     }
 
+    const sessionCheck = async () => {
+      const latest = await store.get(sessionId)
+      return Boolean(latest && latest.kind === 'ucloud' && latest.userId === session.userId)
+    }
     await submitAssignment({
       token: session.accessToken,
       userId: session.userId,
       assignmentId,
       content,
       attachmentIds,
+      intents: intentManager,
+      sessionId,
+      sessionCheck,
     })
     const slid = slideSessionExpiry(session)
-    if (slid !== session && !await updateSessionIfUnchanged(store, sessionId, session, slid)) {
-      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已退出，请重新登录' })
-    }
+    // 学校已接受提交：之后无论会话是否被登出/续期冲突，都返回成功，不能改写成 401。
+    if (slid !== session) await persistSession(store, sessionId, session, slideSessionExpiry)
     return c.json({ success: true, data: { submitted: true } })
   })
 
@@ -185,7 +231,9 @@ export function createApiRoutes({ getSessionStore }) {
       throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
     }
 
-    const courses = await listCourses({ token: session.accessToken, userId: session.userId })
+    const { value: courses } = await retryOnUcloud401(sessionId, session, (current) =>
+      listCourses({ token: current.accessToken, userId: current.userId }),
+    )
     return c.json({ success: true, data: { courses } })
   })
 
@@ -199,11 +247,13 @@ export function createApiRoutes({ getSessionStore }) {
     }
     if (!siteId) throw new ApiError(400, '缺少课程 ID')
 
-    const tree = await listCoursewareTree({
-      token: session.accessToken,
-      siteId,
-      userId: session.userId,
-    })
+    const { value: tree } = await retryOnUcloud401(sessionId, session, (current) =>
+      listCoursewareTree({
+        token: current.accessToken,
+        siteId,
+        userId: current.userId,
+      }),
+    )
     return c.json({ success: true, data: { tree } })
   })
 

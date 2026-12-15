@@ -20,21 +20,27 @@ export function createSourcesRoutes({ allowedOrigins = [] } = {}) {
     }
   }
 
-  routes.post('/github', limitBrowse(async (c) => {
-    admit(c)
+  // 先做来源准入再计数：被拒绝的跨站请求不能消耗正常用户的请求额度。
+  function admitted(limiter, handler) {
+    const limited = limiter(handler)
+    return (c) => {
+      admit(c)
+      return limited(c)
+    }
+  }
+
+  routes.post('/github', admitted(limitBrowse, async (c) => {
     const { url } = await readJson(c.req.raw)
     const repository = await getGithubRepository(url)
     return c.json({ success: true, data: { repository } })
   }))
 
-  routes.get('/github/contents', limitBrowse(async (c) => {
-    admit(c)
+  routes.get('/github/contents', admitted(limitBrowse, async (c) => {
     const data = await listGithubContents(c.req.query())
     return c.json({ success: true, data })
   }))
 
-  routes.get('/github/download', limitDownload(async (c) => {
-    admit(c)
+  routes.get('/github/download', admitted(limitDownload, async (c) => {
     const { response, filename } = await getGithubFile(c.req.query())
     // c.body 保留中间件设置的 CORS / 安全头；仅复制文件长度，不转发 Cookie 等上游头。
     c.header('Content-Type', 'application/octet-stream')

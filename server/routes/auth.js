@@ -1,23 +1,18 @@
 import { Hono } from 'hono'
 import { ApiError, readJson, withDeadline } from '../http.js'
 import { CAS_CLIENTS, casAuthenticate, casClientRedirect, mergeCookies } from '../services/cas.js'
-import { getUserInfo, loginUcloudWithTicket, refreshAccessToken } from '../services/ucloud.js'
+import { getUserInfo, loginUcloudWithTicket } from '../services/ucloud.js'
+import { createUcloudSessionManager } from '../services/ucloud-session.js'
 import { loginJwgl, loginJwglWithTicket, validateJwglSession } from '../services/jwgl.js'
 import { loginJwglweixin, validateWeixinSession } from '../services/jwglweixin.js'
 import { createLoginRateLimiter, createRequestRateLimiter } from '../rate-limit.js'
-import { deleteSessionIfUnchanged, revokeSession, updateSessionIfUnchanged } from '../session-guard.js'
+import { deleteSessionIfUnchanged, revokeSession, persistSession, activeSessionFromUpdate } from '../session-guard.js'
+import { expiresAt, slideSessionExpiry } from '../session-policy.js'
 import { withUserAgent } from '../user-agent.js'
 import { byrdocsSessionKey, loginByrdocs, saveByrdocsSession } from '../services/byrdocs.js'
+import { logRequest, markDegraded } from '../log-redact.js'
 
-// 服务端会话 7 天；探活/业务成功时滑动续期，30 天绝对上限。
-// 上游会话可能提前失效，届时提示重新登录即可。
-const SESSION_TTL_MS = 7 * 86400000
-// 滑动续期的绝对上限：无论怎么活跃，距创建 30 天必须重新登录——
-// 被盗 sessionId 的最长有效窗口要有硬顶
-const SESSION_ABSOLUTE_MS = 30 * 86400000
-// 剩余时间低于 6 天才滑动：每次成功请求都回写是写放大（KV 按天配额），
-// 这样每天最多滑一次，剩余充足时零写入
-const SESSION_SLIDE_BELOW_MS = 6 * 86400000
+export { slideSessionExpiry }
 
 const UCLOUD_SERVICE = 'https://ucloud.bupt.edu.cn'
 
@@ -30,50 +25,6 @@ const JWGL_SERVICE = 'https://jwgl.bupt.edu.cn/'
 
 function newSessionId() {
   return crypto.randomUUID()
-}
-
-function expiresAt() {
-  return Date.now() + SESSION_TTL_MS
-}
-
-/**
- * 滑动续期（纯函数，不碰存储）：会话被正常使用且剩余不足 6 天时，把过期
- * 时间推到 min(现在+7天, 创建起 30 天绝对上限)。调用方比较返回值与入参
- * 的引用决定是否回写 store（与 token/cookie 刷新合并成一次写）。
- *
- * 老会话（滑动机制上线前建的）没有 createdAt：按 expiresAt-7天 补推，
- * 绝对上限从此刻起算，不会被无限续。
- * @returns {object} 无需续期时原样返回入参引用，否则返回带新 expiresAt 的副本
- */
-export function slideSessionExpiry(session) {
-  const now = Date.now()
-  const createdAt = Number.isFinite(session.createdAt) ? session.createdAt : session.expiresAt - SESSION_TTL_MS
-  if (session.expiresAt - now >= SESSION_SLIDE_BELOW_MS) return session
-  const expiresAt = Math.min(now + SESSION_TTL_MS, createdAt + SESSION_ABSOLUTE_MS)
-  if (expiresAt <= session.expiresAt) return session
-  return { ...session, createdAt, expiresAt }
-}
-
-/**
- * 云邮会话探活，必要时静默续期。
- *
- * access_token 只有约 2 小时（expires_in: 7199）。不做续期的话用户每两小时就要
- * 重新登录一次，不可用。云邮前端自己是这么做的（见 api-reference.md 1.3），照抄。
- *
- * @returns {Promise<object|null>} 续期后的会话；彻底失效返回 null
- */
-async function renewUcloudSession(session) {
-  if (!session.refreshToken) return null
-
-  try {
-    const token = await refreshAccessToken(session.refreshToken)
-    // 换到新 token 后必须真调一次接口确认可用，否则只是把错误推迟到下一步
-    await getUserInfo(token.access_token)
-    return { ...session, accessToken: token.access_token, refreshToken: token.refresh_token || session.refreshToken }
-  } catch (error) {
-    if (error.status === 401) return null
-    throw error
-  }
 }
 
 /**
@@ -107,7 +58,6 @@ async function loginBothSystems({ username, password, fetchImpl = fetch }) {
     // 401 = 密码不匹配（教务密码 ≠ 统一身份密码）；502 = 移动教务不可达。
     // 两种都要继续试 jwgl——校内可能 jwglweixin 故障，校外密码不同但校内可回退。
     const passwordWrong = weixinError.status === 401
-    console.warn(`[auth] 移动教务登录失败（${weixinError.stage || 'unknown'}: ${weixinError.message}），回退教务处 CAS`)
     jwglVia = 'cas'
     try {
       const jwglCas = await casAuthenticate({
@@ -117,15 +67,13 @@ async function loginBothSystems({ username, password, fetchImpl = fetch }) {
         fetchImpl: reuseCookies(fetchImpl, ucloudCas.cookies),
       })
       jwgl = { kind: 'jwgl', ...(await loginJwglWithTicket(jwglCas.ticket, fetchImpl)) }
-    } catch (error) {
-      console.warn(`[auth] 教务处 CAS 登录失败（${error.stage || 'unknown'}: ${error.message}），回退到原登录方式`)
+    } catch {
       jwglVia = 'legacy'
       try {
         jwgl = { kind: 'jwgl', ...(await loginJwgl({ username, password, fetchImpl })) }
       } catch (legacyError) {
         const unreachable = legacyError.stage === 'jwgl-connect'
         if (unreachable || (passwordWrong && legacyError.status === 401)) {
-          console.warn('[auth] 教务登录全部失败，降级为仅云邮登录')
           return {
             ucloud,
             jwgl: null,
@@ -164,8 +112,9 @@ function reuseCookies(fetchImpl, cookies) {
   }
 }
 
-export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOrigins = [] }) {
+export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOrigins = [], ucloudSessions = null }) {
   const routes = new Hono()
+  const ucloudSessionManager = ucloudSessions || createUcloudSessionManager({ getSessionStore })
   const limitLogin = createLoginRateLimiter()
   const limitWecomStart = createRequestRateLimiter({ maxRequests: 30 })
 
@@ -174,6 +123,7 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
   routes.post('/auth/login', limitLogin(async (c) => {
     const { username, password } = await readJson(c.req.raw)
     const { ucloud, jwgl, jwglVia, jwglMessage, jwglPasswordNeeded } = await loginBothSystems({ username, password })
+    if (jwglVia !== 'weixin') markDegraded(c, `jwgl-${jwglVia}`, 'auth-login')
     const store = getSessionStore()
     const ucloudSessionId = newSessionId()
 
@@ -205,10 +155,13 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
     const byrdocs = {}
     try {
       const token = await withDeadline(3000, () => loginByrdocs({ username, password }))
-      await saveByrdocsSession(store, ucloudSessionId, token)
-      byrdocs.token = token
+      const current = await store.get(ucloudSessionId)
+      if (!current || current.kind !== 'ucloud') throw new Error('会话已退出')
+      if (await saveByrdocsSession(store, ucloudSessionId, token)) byrdocs.token = token
+      else throw new Error('会话已退出')
     } catch {
       byrdocs.message = 'BYR Docs 暂未连接，可在添加源页补充连接；课表和作业不受影响'
+      markDegraded(c, 'byrdocs-unavailable', 'auth-login')
     }
 
     return c.json({
@@ -243,7 +196,6 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
     })
   }))
 
-  const probes = new Map()
   routes.post('/ucloud/session', async (c) => {
     const { sessionId } = await readJson(c.req.raw)
     const store = getSessionStore()
@@ -253,48 +205,40 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
       throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
     }
 
-    async function persist(snapshot, next) {
-      const slid = slideSessionExpiry(next)
-      if (slid === snapshot) return slid
-      try {
-        if (await updateSessionIfUnchanged(store, sessionId, snapshot, slid)) return slid
-        const latest = await store.get(sessionId)
-        if (latest?.kind === 'ucloud') return latest
-      } catch {
-        throw new ApiError(503, { stage: 'oauth-refresh-persist', msg: '续期保存失败，请稍后重试' })
-      }
-      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已退出，请重新登录' })
-    }
-
-    async function refresh() {
-      const latest = await store.get(sessionId)
-      if (!latest) throw new ApiError(401, '云邮登录已退出，请重新登录')
-      if (latest.accessToken !== session.accessToken) return latest
-      const renewed = await renewUcloudSession(latest)
-      if (renewed) return persist(latest, renewed)
-      await deleteSessionIfUnchanged(store, sessionId, latest)
-      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
-    }
-
-    let slid
+    let active = null
     try {
       await getUserInfo(session.accessToken)
     } catch (error) {
-      if (error.status !== 401) throw error
-      if (!probes.has(sessionId)) {
-        probes.set(sessionId, refresh().finally(() => probes.delete(sessionId)))
+      if (!(error instanceof ApiError) || error.status !== 401) throw error
+      const result = await ucloudSessionManager.refresh(sessionId, { failedAccessToken: session.accessToken })
+      if (result.error) throw result.error
+      if (!result.session) {
+        throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
       }
-      slid = await probes.get(sessionId)
+      active = result.session
     }
-    slid ??= await persist(session, session)
+
+    if (!active) {
+      // 探活成功也要确认会话没有被并发登出/滑动续期（P0-1）
+      const updated = await persistSession(store, sessionId, session, slideSessionExpiry)
+      active = activeSessionFromUpdate(updated, {
+        stage: 'ucloud-auth',
+        goneMsg: '云邮登录已退出，请重新登录',
+        storageStage: 'oauth-refresh-persist',
+        storageMsg: '续期保存失败，请稍后重试',
+      })
+    }
+    if (active?.kind !== 'ucloud') {
+      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已退出，请重新登录' })
+    }
 
     return c.json({
       success: true,
       data: {
         sessionId,
-        username: slid.username,
-        realName: slid.realName,
-        expiresAt: slid.expiresAt,
+        username: active.username,
+        realName: active.realName,
+        expiresAt: active.expiresAt,
       },
     })
   })
@@ -307,8 +251,11 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
     // 同库，会被整键抹掉。删不存在的键保持幂等成功。
     const session = typeof sessionId === 'string' ? await store.get(sessionId) : null
     if (session?.kind === 'ucloud') {
-      await revokeSession(store, sessionId)
+      // 先清派生凭证再清主会话：并发的 BYR 补连若检查到主会话仍有效，派生键也已有
+      // 墓碑挡住写入，不会出现「主会话已注销但派生凭证写回」的窗口。
       await revokeSession(store, byrdocsSessionKey(sessionId))
+      await revokeSession(store, sessionId)
+      ucloudSessionManager.forget(sessionId)
     }
     return c.json({ success: true })
   })
@@ -348,12 +295,13 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
         throw error
       }
       const slid = slideSessionExpiry(session)
-      if (slid !== session && !await updateSessionIfUnchanged(store, sessionId, session, slid)) {
-        throw new ApiError(401, { stage: 'jwgl-auth', msg: '教务登录已退出，请重新登录' })
-      }
+      const active = slid === session ? session : activeSessionFromUpdate(
+        await persistSession(store, sessionId, session, slideSessionExpiry),
+        { stage: 'jwgl-auth', goneMsg: '教务登录已退出，请重新登录' },
+      )
       return c.json({
         success: true,
-        data: { sessionId, username: session.username, expiresAt: slid.expiresAt },
+        data: { sessionId, username: session.username, expiresAt: active.expiresAt },
       })
     }
 
@@ -366,14 +314,19 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
     }
 
     // Cookie 刷新与滑动续期合并成至多一次回写
-    const slid = slideSessionExpiry(cookies !== session.cookies ? { ...session, cookies } : session)
-    if (slid !== session && !await updateSessionIfUnchanged(store, sessionId, session, slid)) {
-      throw new ApiError(401, { stage: 'jwgl-auth', msg: '教务登录已退出，请重新登录' })
+    let active = slideSessionExpiry(cookies !== session.cookies ? { ...session, cookies } : session)
+    if (active !== session) {
+      const updated = await persistSession(store, sessionId, session, (current) => {
+        if (current.cookies !== session.cookies) return slideSessionExpiry(current)
+        const withCookies = cookies !== current.cookies ? { ...current, cookies } : current
+        return slideSessionExpiry(withCookies)
+      })
+      active = activeSessionFromUpdate(updated, { stage: 'jwgl-auth', goneMsg: '教务登录已退出，请重新登录' })
     }
 
     return c.json({
       success: true,
-      data: { sessionId, username: session.username, expiresAt: slid.expiresAt },
+      data: { sessionId, username: session.username, expiresAt: active.expiresAt },
     })
   })
 
@@ -504,7 +457,9 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
     // code/state 打到我们 callback，把别人的 sessionId 塞进受害者浏览器。
     const boundState = readCookie(c, WECOM_STATE_COOKIE)
     if (!boundState || boundState !== state) {
-      console.warn('[auth] 企业微信回调 state 校验失败', { hasCookie: Boolean(boundState) })
+      logRequest(c, 'warn', 'wecom_callback', {
+        status: 302, stage: 'wecom-callback', reason: 'state-mismatch',
+      })
       return redirectToFrontend(c, frontendUrl, '#/login?error=wecom-state', [expireStateCookie()])
     }
 
@@ -544,11 +499,8 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
 
     if (!ticket) {
       // 修复会话绑定后仍走到这里：code 已过期，或 CAS 对这次交换另有要求。
-      // hadCasSession 标记能区分「没带会话」和「带了仍被拒」两种形态。
-      console.warn('[auth] 企业微信回调没拿到 ticket', {
-        status: response.status,
-        hasLocation: Boolean(location),
-        hadCasSession: Boolean(casCookies),
+      logRequest(c, 'warn', 'wecom_callback', {
+        status: 302, stage: 'wecom-callback', reason: 'no-ticket', upstreamStatus: response.status,
       })
       return redirectToFrontend(c, frontendUrl, '#/login?error=wecom-no-ticket', [expireStateCookie()])
     }

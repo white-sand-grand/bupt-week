@@ -58,6 +58,13 @@ export function createAgentRoutes({ getSessionStore, getBusinessService }) {
         }
       } else result = await service.call('agent', request)
       if (result.error?.retryAfter) c.header('Retry-After', String(result.error.retryAfter))
+      if (result.error) {
+        c.set('logError', {
+          stage: result.error.stage,
+          code: result.error.code,
+          retryAfter: result.error.retryAfter,
+        })
+      }
       return c.json(result.error || { success: true, data: result.data }, result.status)
     }))
   }

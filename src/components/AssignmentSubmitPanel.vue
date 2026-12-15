@@ -207,7 +207,13 @@ async function runSubmit() {
   } catch (caught) {
     const status = Number(caught?.status)
     if (status === 409) {
-      // 后端确认学校已有记录：刷新成“已提交”，不要误导用户重试。
+      if (caught?.code === 'SUBMISSION_IN_PROGRESS') {
+        // 另一份提交正在处理：显示“处理中，请稍后核对”，不能当成已提交也不要自动重发。
+        error.value = caught?.message || '这份作业正在提交处理中，请稍后核对学校记录，不要重复提交。'
+        return
+      }
+      // 后端确认学校已有记录（ASSIGNMENT_ALREADY_SUBMITTED 或旧语义）：
+      // 刷新成“已提交”，不要误导用户重试。
       const alreadySubmitted = await refreshStatus()
       if (alreadySubmitted !== true && !error.value) {
         error.value = caught?.message || '学校已记录这份作业的提交，请先核对作业状态。'

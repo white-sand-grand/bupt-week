@@ -1,4 +1,5 @@
 import { ApiError } from '../http.js'
+import { fetchWithTimeout, isUpstreamTimeout } from '../upstream.js'
 import { mergeCookies } from './cas.js'
 import { buildHeaders, isLoginPage, parseSetCookies } from './jwgl.js'
 
@@ -192,14 +193,19 @@ export async function fetchTimetable({ cookies, week, mode, fetchImpl = fetch })
   let response
   let html
   try {
-    response = await fetchImpl(`${JWGL_BASE}/jsxsd/framework/xsdPerson.jsp${query ? `?${query}` : ''}`, {
-      headers: buildHeaders(cookies, { Referer: `${JWGL_BASE}/jsxsd/framework/xsMain_bjyddx.jsp` }),
-      signal: AbortSignal.timeout(30_000),
-    })
-    html = await response.text()
+    ({ response, body: html } = await fetchWithTimeout(
+      fetchImpl,
+      `${JWGL_BASE}/jsxsd/framework/xsdPerson.jsp${query ? `?${query}` : ''}`,
+      { headers: buildHeaders(cookies, { Referer: `${JWGL_BASE}/jsxsd/framework/xsMain_bjyddx.jsp` }) },
+      { timeoutMs: 30_000, read: 'text' },
+    ))
   } catch (error) {
     if (error instanceof ApiError) throw error
-    throw new ApiError(502, { stage: 'jwgl-timetable', msg: '连不上教务系统，请稍后重试' })
+    throw new ApiError(502, {
+      stage: 'jwgl-timetable',
+      msg: isUpstreamTimeout(error) ? '教务系统响应超时，请稍后重试' : '连不上教务系统，请稍后重试',
+      cause: error,
+    })
   }
 
   if (response.status === 401 || response.status === 403 || isLoginPage(html)) {

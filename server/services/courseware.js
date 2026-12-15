@@ -1,8 +1,10 @@
 import { ApiError } from '../http.js'
+import { fetchWithTimeout, isUpstreamTimeout } from '../upstream.js'
 
 const API_ORIGIN = 'https://apiucloud.bupt.edu.cn'
 const BUSINESS_AUTH = 'Basic c3dvcmQ6c3dvcmRfc2VjcmV0'
 const TENANT_ID = '000000'
+const COURSEWARE_TIMEOUT_MS = 25_000
 
 /**
  * 课程资料树（课件）。接口未经真实账号实测（【待实测】，见
@@ -33,9 +35,10 @@ export async function listCoursewareTree({ token, siteId, userId, fetchImpl = fe
     `${API_ORIGIN}/ykt-site/site-resource/tree/student?siteId=${encodeURIComponent(siteId)}` +
     `&userId=${encodeURIComponent(userId)}`
 
+  let response
   let body
   try {
-    const response = await fetchImpl(url, {
+    ({ response, body } = await fetchWithTimeout(fetchImpl, url, {
       method: 'POST',
       headers: {
         'Blade-Auth': token,
@@ -44,8 +47,7 @@ export async function listCoursewareTree({ token, siteId, userId, fetchImpl = fe
         'Content-Type': 'application/json',
       },
       body: '{}',
-    })
-    body = await response.json().catch(() => null)
+    }, { timeoutMs: COURSEWARE_TIMEOUT_MS, read: 'json' }))
     if (response.status === 401) {
       // access_token 约 2 小时过期，引导重新登录而不是报上游故障
       throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
@@ -55,7 +57,14 @@ export async function listCoursewareTree({ token, siteId, userId, fetchImpl = fe
     }
   } catch (error) {
     if (error instanceof ApiError) throw error
-    throw new ApiError(502, { stage: 'ucloud-courseware', msg: `无法连接云邮服务（${API_ORIGIN.replace(/^https?:\/\//, '')}）` })
+    if (isUpstreamTimeout(error)) {
+      throw new ApiError(502, { stage: 'ucloud-courseware', msg: '获取课件超时，请稍后重试', cause: error })
+    }
+    throw new ApiError(502, {
+      stage: 'ucloud-courseware',
+      msg: `无法连接云邮服务（${API_ORIGIN.replace(/^https?:\/\//, '')}）`,
+      cause: error,
+    })
   }
 
   if (!body || body.success === false || (body.code !== undefined && body.code !== 200)) {

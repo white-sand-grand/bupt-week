@@ -1,4 +1,5 @@
 import { ApiError } from '../http.js'
+import { fetchWithTimeout, isUpstreamTimeout } from '../upstream.js'
 
 /**
  * 移动教务（jwglweixin.bupt.edu.cn）—— 课表主数据源。
@@ -46,6 +47,23 @@ function codeIsSuccess(payload) {
 }
 
 /**
+ * 移动教务登录失败是否属于「明确的账号/密码拒绝」。
+ *
+ * 该接口没有统一错误码：密码错是 HTTP 200 + {code:"0", Msg:"..."}，
+ * 维护期/网关故障可能是 5xx 或带维护文案的 200。只有明确指向凭证失败才
+ * 返回 401，其余非成功响应一律按上游故障 502，避免误报密码错触发降级/重登。
+ */
+function isLoginAuthFailure(response, payload) {
+  if (response?.status >= 500 || response?.status === 429) return false
+  if (response?.status === 401 || response?.status === 403) return true
+  if (!payload) return false
+  if (Number(payload.code) === 401) return true
+  const message = String(payload.Msg || payload.msg || '')
+  if (/维护|繁忙|稍后|不可用|异常|故障|超时/.test(message)) return false
+  return /密码|帐号|账号|学号|用户名|用户不存在|认证|登录失败|验证码/.test(message)
+}
+
+/**
  * 用学号密码换移动教务 token。
  *
  * 密码错与网络错分开报：密码错（401）是登录编排里「试下一个数据源」和前端
@@ -60,21 +78,31 @@ export async function loginJwglweixin({ username, password, fetchImpl = fetch })
   let response
   let payload
   try {
-    response = await fetchImpl(LOGIN_URL, {
-      method: 'POST',
-      headers: { ...HEADERS, Referer: `${WEIXIN_BASE}/sjd/#/login`, 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ userNo: username, pwd: password }).toString(),
-      signal: AbortSignal.timeout(20_000),
-    })
-    payload = await response.json().catch(() => null)
+    ({ response, body: payload } = await fetchWithTimeout(
+      fetchImpl,
+      LOGIN_URL,
+      {
+        method: 'POST',
+        headers: { ...HEADERS, Referer: `${WEIXIN_BASE}/sjd/#/login`, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ userNo: username, pwd: password }).toString(),
+      },
+      { timeoutMs: 20_000, read: 'json' },
+    ))
   } catch (error) {
     if (error instanceof ApiError) throw error
-    throw new ApiError(502, { stage: 'jwglweixin-connect', msg: '连不上移动教务，请稍后重试' })
+    throw new ApiError(502, {
+      stage: 'jwglweixin-connect',
+      msg: isUpstreamTimeout(error) ? '连接移动教务超时，请稍后重试' : '连不上移动教务，请稍后重试',
+      cause: error,
+    })
   }
 
   if (!codeIsSuccess(payload)) {
     const message = payload?.Msg || payload?.msg || '移动教务登录失败'
-    throw new ApiError(401, { stage: 'jwglweixin-login', msg: message })
+    if (isLoginAuthFailure(response, payload)) {
+      throw new ApiError(401, { stage: 'jwglweixin-login', msg: message })
+    }
+    throw new ApiError(502, { stage: 'jwglweixin-login', msg: message })
   }
 
   const token = String(payload?.data?.token ?? '').trim()
@@ -315,21 +343,30 @@ export function buildWeekIndex(allPayload, currentPayload) {
 
 /** token → 整学期解析结果。前端按周补漏会连发多个请求，别每次都打上游。 */
 const semesterCache = new Map()
+const semesterInflight = new Map()
 const SEMESTER_CACHE_TTL_MS = 5 * 60_000
+const SEMESTER_CACHE_MAX = 50
 
 async function requestCurriculum(token, week, fetchImpl) {
   let response
   let payload
   try {
-    response = await fetchImpl(`${CURRICULUM_URL}?week=${encodeURIComponent(week)}`, {
-      method: 'POST',
-      headers: { ...HEADERS, token },
-      signal: AbortSignal.timeout(30_000),
-    })
-    payload = await response.json().catch(() => null)
+    ({ response, body: payload } = await fetchWithTimeout(
+      fetchImpl,
+      `${CURRICULUM_URL}?week=${encodeURIComponent(week)}`,
+      {
+        method: 'POST',
+        headers: { ...HEADERS, token },
+      },
+      { timeoutMs: 30_000, read: 'json' },
+    ))
   } catch (error) {
     if (error instanceof ApiError) throw error
-    throw new ApiError(502, { stage: 'jwglweixin-timetable', msg: '连不上移动教务，请稍后重试' })
+    throw new ApiError(502, {
+      stage: 'jwglweixin-timetable',
+      msg: isUpstreamTimeout(error) ? '移动教务响应超时，请稍后重试' : '连不上移动教务，请稍后重试',
+      cause: error,
+    })
   }
 
   // token 失效在移动教务侧有多种表现（HTTP 500 + JSON + token关键词、code:401）。
@@ -350,25 +387,35 @@ async function requestCurriculum(token, week, fetchImpl) {
 async function loadSemester(token, fetchImpl) {
   const cached = semesterCache.get(token)
   if (cached && Date.now() - cached.fetchedAt < SEMESTER_CACHE_TTL_MS) return cached
+  if (semesterInflight.has(token)) return semesterInflight.get(token)
 
-  const [currentPayload, allPayload] = await Promise.all([
-    requestCurriculum(token, '', fetchImpl),
-    requestCurriculum(token, 'all', fetchImpl),
-  ])
-  const built = buildWeekIndex(allPayload, currentPayload)
-  const entry = { ...built, fetchedAt: Date.now() }
-  semesterCache.set(token, entry)
-  if (semesterCache.size > 50) {
-    // 粗暴防泄漏：会话数不会多，超量全清（TTL 很短，代价可忽略）
-    semesterCache.clear()
+  let task
+  task = (async () => {
+    const [currentPayload, allPayload] = await Promise.all([
+      requestCurriculum(token, '', fetchImpl),
+      requestCurriculum(token, 'all', fetchImpl),
+    ])
+    const built = buildWeekIndex(allPayload, currentPayload)
+    const entry = { ...built, fetchedAt: Date.now() }
+    semesterCache.delete(token)
     semesterCache.set(token, entry)
-  }
-  return entry
+    while (semesterCache.size > SEMESTER_CACHE_MAX) {
+      const oldest = semesterCache.keys().next().value
+      if (oldest === undefined) break
+      semesterCache.delete(oldest)
+    }
+    return entry
+  })().finally(() => {
+    if (semesterInflight.get(token) === task) semesterInflight.delete(token)
+  })
+  semesterInflight.set(token, task)
+  return task
 }
 
-/** 测试用：清空整学期缓存。 */
+/** 测试用：清空整学期缓存与在途请求。 */
 export function __clearSemesterCache() {
   semesterCache.clear()
+  semesterInflight.clear()
 }
 
 /**

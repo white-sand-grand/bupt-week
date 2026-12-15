@@ -1766,6 +1766,33 @@ async function loginAndOpenAssignments(page, assignmentsFixture = ASSIGNMENTS_FI
   await page.click('.tabs button:nth-child(2)')
 }
 
+/** 给提交测试挂学校侧 mock（detail / submit-view / submit），并打开实验提交面板。 */
+async function routeSubmitMocks(page, { onSubmit, isSubmitted = () => false }) {
+  await page.route('**/api/ucloud/assignment/detail', (route) => fulfill(route, {
+    success: true,
+    data: { content: '完成实验并上传报告。', description: '', attachments: [], uploadUserId: 'student-1' },
+  }))
+  await page.route('**/api/ucloud/assignment/submit-view', (route) => fulfill(route, {
+    success: true,
+    data: {
+      submitView: isSubmitted()
+        ? { assignmentStatus: 0, submitTime: '2026-12-15 12:00:00' }
+        : { assignmentStatus: 99 },
+    },
+  }))
+  await page.route('**/api/ucloud/assignment/submit', onSubmit)
+}
+
+async function openSubmitPanel(page) {
+  await loginAndOpenAssignments(page)
+  await page.waitForSelector('.card')
+  await page.getByRole('switch', { name: '实验性作业提交' }).click()
+  const card = page.locator('.card', { hasText: '实验一 线性表' })
+  await card.locator('.card-main').click()
+  await card.locator('.experimental-submit').waitFor()
+  return card
+}
+
 test('作业：按紧急度排序、按课程分组、状态徽标正确', async () => {
   const page = await browser.newPage()
   try {
@@ -2000,6 +2027,127 @@ test('实验提交：默认关闭，开关持久化；上传并经学校回读�
     await toggle.click()
     assert.equal(await card.locator('.experimental-submit').count(), 0)
     assert.match(await card.locator('.go-submit').getAttribute('href'), /assignmentId=hw-exp1/)
+  } finally {
+    await page.close()
+  }
+})
+
+test('实验提交：两标签页并发（同正文/不同正文）第二个显示处理中，不当作已提交也不自动重发', async () => {
+  const page1 = await browser.newPage()
+  const page2 = await browser.newPage()
+  try {
+    let submitStarted
+    const started = new Promise((resolve) => { submitStarted = resolve })
+    let releaseSubmit
+    const submitGate = new Promise((resolve) => { releaseSubmit = resolve })
+    const payloads = []
+    let schoolSubmitted = false
+
+    await routeSubmitMocks(page1, {
+      isSubmitted: () => schoolSubmitted,
+      onSubmit: async (route) => {
+        payloads.push(route.request().postDataJSON())
+        submitStarted()
+        await submitGate
+        schoolSubmitted = true
+        return fulfill(route, { success: true, data: { submitted: true } })
+      },
+    })
+    await routeSubmitMocks(page2, {
+      onSubmit: async (route) => {
+        payloads.push(route.request().postDataJSON())
+        return fulfill(route, {
+          success: false,
+          stage: 'ucloud-assignment-submit',
+          code: 'SUBMISSION_IN_PROGRESS',
+          msg: '这份作业正在提交处理中，请稍后核对学校记录，不要重复提交',
+        }, 409)
+      },
+    })
+
+    const card1 = await openSubmitPanel(page1)
+    const card2 = await openSubmitPanel(page2)
+    await card1.locator('textarea[aria-label="提交正文"]').fill('同一份正文')
+    await card1.getByRole('button', { name: '提交到学校', exact: true }).click()
+    await card1.getByRole('button', { name: '确认提交到学校' }).click()
+    await started
+
+    // 第二个标签页同正文：409 处理中，不显示已提交
+    await card2.locator('textarea[aria-label="提交正文"]').fill('同一份正文')
+    await card2.getByRole('button', { name: '提交到学校', exact: true }).click()
+    await card2.getByRole('button', { name: '确认提交到学校' }).click()
+    await card2.locator('.submit-error').waitFor()
+    assert.match(await card2.locator('.submit-error').textContent(), /处理中|稍后核对/)
+    assert.equal(await card2.locator('.submit-success').count(), 0)
+    assert.equal(payloads.length, 2, '同正文第二份请求被后端以 409 处理中拒绝')
+    await page2.waitForTimeout(150)
+    assert.equal(payloads.length, 2, '处理中不得自动重发')
+
+    // 同一标签页改成不同正文再提交：同样显示处理中，不被静默丢弃
+    await card2.locator('textarea[aria-label="提交正文"]').fill('不同正文')
+    const secondResponse = page2.waitForResponse('**/api/ucloud/assignment/submit')
+    await card2.getByRole('button', { name: '提交到学校', exact: true }).click()
+    await card2.getByRole('button', { name: '确认提交到学校' }).click()
+    await secondResponse
+    assert.equal(payloads.length, 3)
+    assert.equal(payloads[2].content, '不同正文')
+    assert.match(await card2.locator('.submit-error').textContent(), /处理中|稍后核对/)
+    assert.equal(await card2.locator('.submit-success').count(), 0)
+
+    releaseSubmit()
+    await card1.locator('.submit-success').waitFor({ timeout: 5000 })
+    assert.equal(payloads[0].content, '同一份正文')
+    assert.equal(payloads.length, 3)
+  } finally {
+    await page1.close()
+    await page2.close()
+  }
+})
+
+test('实验提交：首个提交失败显示错误可重试；unknown 进入待核对且不自动重发', async () => {
+  const page = await browser.newPage()
+  try {
+    let mode = 'reject'
+    let submitCalls = 0
+    await routeSubmitMocks(page, {
+      onSubmit: (route) => {
+        submitCalls += 1
+        if (mode === 'reject') {
+          return fulfill(route, {
+            success: false,
+            stage: 'ucloud-assignment-submit',
+            msg: '学校明确拒绝了这次提交，请核对后重试',
+          }, 400)
+        }
+        return fulfill(route, {
+          success: false,
+          stage: 'ucloud-assignment-submit',
+          code: 'SUBMIT_RESULT_UNKNOWN',
+          msg: '提交结果未知：学校可能已收到提交，请先到云邮核对记录，不要直接重复提交',
+        }, 503)
+      },
+    })
+
+    const card = await openSubmitPanel(page)
+    const textarea = card.locator('textarea[aria-label="提交正文"]')
+    await textarea.fill('实验报告正文')
+    await card.getByRole('button', { name: '提交到学校', exact: true }).click()
+    await card.getByRole('button', { name: '确认提交到学校' }).click()
+    await card.locator('.submit-error').waitFor()
+    assert.match(await card.locator('.submit-error').textContent(), /明确拒绝/)
+    assert.equal(await card.locator('.submit-success').count(), 0)
+    assert.equal(submitCalls, 1)
+
+    // 失败后可重试；这次响应丢失 → 503 SUBMIT_RESULT_UNKNOWN
+    mode = 'unknown'
+    await card.getByRole('button', { name: '提交到学校', exact: true }).click()
+    await card.getByRole('button', { name: '确认提交到学校' }).click()
+    await card.locator('.submit-uncertain').waitFor({ timeout: 8000 })
+    assert.match(await card.locator('.submit-uncertain').textContent(), /核对学校状态/)
+    assert.match(await card.locator('.submit-uncertain').textContent(), /不要直接重复提交/)
+    assert.equal(submitCalls, 2, 'unknown 不得自动重发提交请求')
+    await page.waitForTimeout(200)
+    assert.equal(submitCalls, 2)
   } finally {
     await page.close()
   }

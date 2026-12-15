@@ -127,6 +127,7 @@ export function uploadAssignmentFile(sessionId, { file, userId, onProgress, sign
         finish(reject, new ApiError(payload?.msg || `附件上传失败（HTTP ${xhr.status}）`, {
           status: xhr.status,
           stage: payload?.stage || 'ucloud-assignment-upload',
+          code: payload?.code,
         }))
         return
       }

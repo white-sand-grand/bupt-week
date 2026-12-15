@@ -1,8 +1,9 @@
 import { ApiError } from '../http.js'
+import { fetchWithTimeout } from '../upstream.js'
 import { withUserAgent } from '../user-agent.js'
-import { redactSensitive } from '../log-redact.js'
 
 const CAS_BASE = 'https://auth.bupt.edu.cn'
+const CAS_TIMEOUT_MS = 25_000
 
 /** CAS 支持的登录方式，见 docs/unified-login-plan.md 第三节。 */
 export const CAS_CLIENTS = {
@@ -12,10 +13,6 @@ export const CAS_CLIENTS = {
   wecomDirect: 'ww-direct',
   /** 扫码 */
   qr: 'mc-qr',
-}
-
-function log(label, data = {}) {
-  console.log(`[cas] ${label}`, redactSensitive(data))
 }
 
 /**
@@ -101,7 +98,6 @@ function translateCasError(casMsg) {
   const normalized = casMsg.replace(/\s+/g, ' ').trim()
   const hit = CAS_MSG_MAP.find(([pattern]) => pattern.test(normalized))
   if (!hit) return casMsg
-  console.warn(`[cas] CAS 失败消息已翻译：原文「${casMsg}」`)
   return hit[1]
 }
 
@@ -130,27 +126,30 @@ export async function casAuthenticate({ username = '', password = '', service, f
   const loginUrl = `${CAS_BASE}/authserver/login?service=${encodeURIComponent(service)}`
 
   let loginPage
+  let loginHtml
   try {
-    loginPage = await fetchImpl(loginUrl, withUserAgent({ redirect: 'manual' }))
+    ({ response: loginPage, body: loginHtml } = await fetchWithTimeout(
+      fetchImpl,
+      loginUrl,
+      withUserAgent({ redirect: 'manual' }),
+      { timeoutMs: CAS_TIMEOUT_MS, read: 'text' },
+    ))
   } catch (error) {
     throw new ApiError(502, {
       stage: 'cas-connect',
       msg: `连不上统一认证服务（${describeNetworkError(error)}）。如果本机走了代理，Node 的 fetch 默认不读 HTTP_PROXY，见 docs/deployment.md`,
+      cause: error,
     })
   }
 
   const cookies = joinCookies(loginPage.headers)
-  const loginHtml = await loginPage.text()
   const execution = pickInputValue(loginHtml, 'execution')
-
-  log('cas:get', { service, status: loginPage.status, hasExecution: Boolean(execution) })
 
   // 已有 SSO 会话（请求带了 CASTGC）时 CAS 不出登录页，直接 302 发 ticket。
   // 这是统一登录里第二次认证的形态：不用重交学号密码。
   if (loginPage.status >= 300 && loginPage.status < 400) {
     const ssoTicket = ticketFromLocation(loginPage.headers.get('location'))
     if (ssoTicket) {
-      log('cas:sso', { service, status: loginPage.status })
       return { cookies, ticket: ssoTicket }
     }
   }
@@ -177,8 +176,10 @@ export async function casAuthenticate({ username = '', password = '', service, f
   })
 
   let casResponse
+  let casBody = ''
   try {
-    casResponse = await fetchImpl(
+    ({ response: casResponse, body: casBody } = await fetchWithTimeout(
+      fetchImpl,
       loginUrl,
       withUserAgent({
         method: 'POST',
@@ -189,18 +190,21 @@ export async function casAuthenticate({ username = '', password = '', service, f
         },
         body: form,
       }),
-    )
+      { timeoutMs: CAS_TIMEOUT_MS, read: 'text' },
+    ))
   } catch (error) {
-    throw new ApiError(502, { stage: 'cas-connect', msg: `统一认证登录请求失败（${describeNetworkError(error)}）` })
+    throw new ApiError(502, {
+      stage: 'cas-connect',
+      msg: `统一认证登录请求失败（${describeNetworkError(error)}）`,
+      cause: error,
+    })
   }
 
   const location = casResponse.headers.get('location') || ''
   const ticket = ticketFromLocation(location)
 
-  log('cas:post', { service, status: casResponse.status, hasTicket: Boolean(ticket) })
-
   if (!ticket) {
-    const errorHtml = location ? '' : await casResponse.text()
+    const errorHtml = location ? '' : casBody
     const casMsg = pickCasError(errorHtml)
     throw new ApiError(401, {
       stage: 'cas-login',
@@ -226,11 +230,17 @@ export async function casClientRedirect({ clientName, service, fetchImpl = fetch
 
   let response
   try {
-    response = await fetchImpl(url, withUserAgent({ redirect: 'manual' }))
+    ({ response } = await fetchWithTimeout(
+      fetchImpl,
+      url,
+      withUserAgent({ redirect: 'manual' }),
+      { timeoutMs: CAS_TIMEOUT_MS, read: 'none' },
+    ))
   } catch (error) {
     throw new ApiError(502, {
       stage: 'wecom-connect',
       msg: `连不上统一认证服务（${describeNetworkError(error)}）`,
+      cause: error,
     })
   }
 

@@ -33,7 +33,7 @@ test('作业 150 条、30 门课在 40 次请求内降级，最多并发四次',
   assert.equal(records[149].id, 149)
   assert.equal(peak, 4)
   assert.equal(calls, 40)
-  assert.equal(status.degraded, true)
+  assert.deepEqual(status.degraded, { courseNames: false, reason: 'subrequest-budget' })
 })
 
 test('RPC 正文停流时返回 503', async () => {

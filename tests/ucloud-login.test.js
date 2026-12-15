@@ -284,16 +284,50 @@ test('refreshAccessToken：没有 refresh_token 时直接 401，不发请求', a
   assert.equal(calls.length, 0)
 })
 
-test('refreshAccessToken：上游拒绝时统一成 401 + oauth-refresh', async () => {
-  const { fetchImpl } = scriptedFetch([json({ error_description: 'refresh 过期' }, 400)])
-  await assert.rejects(
-    () => refreshAccessToken('old', fetchImpl),
-    (error) => {
-      assert.equal(error.status, 401)
-      assert.equal(error.stage, 'oauth-refresh')
-      return true
-    },
-  )
+test('refreshAccessToken：按显式错误码区分认证拒绝与瞬态故障，不靠 400/文案猜', async () => {
+  const cases = [
+    { name: '400 invalid_grant', body: { error: 'invalid_grant', error_description: 'refresh token expired' }, status: 400, expected: 401, code: 'invalid_grant' },
+    { name: '400 invalid_request', body: { error: 'invalid_request' }, status: 400, expected: 502, code: 'invalid_request' },
+    { name: '400 仅文案像过期', body: { error_description: 'refresh 过期 consumed' }, status: 400, expected: 502, code: '' },
+    { name: '401 无错误码', body: { msg: 'unauthorized' }, status: 401, expected: 401, code: '' },
+    { name: '401 invalid_client 是配置错', body: { error: 'invalid_client' }, status: 401, expected: 502, code: 'invalid_client' },
+    { name: '403', body: { error: 'access_denied' }, status: 403, expected: 502, code: 'access_denied' },
+    { name: '429 限流', body: { error: 'too_many_requests' }, status: 429, expected: 502, code: 'too_many_requests' },
+    { name: '502 上游故障', body: { msg: 'bad gateway' }, status: 502, expected: 502, code: '' },
+  ]
+  for (const item of cases) {
+    const { fetchImpl } = scriptedFetch([json(item.body, item.status)])
+    await assert.rejects(
+      () => refreshAccessToken('old', fetchImpl),
+      (error) => {
+        assert.equal(error.status, item.expected, item.name)
+        assert.equal(error.stage, 'oauth-refresh', item.name)
+        assert.equal(error.upstreamCode, item.code, item.name)
+        assert.equal(error.upstreamStatus, item.status, item.name)
+        assert.ok(error.body.msg, item.name)
+        return true
+      },
+    )
+  }
+})
+
+test('refreshAccessToken：网络异常与超时返回 502，保留原始 cause，不伪装成 401', async () => {
+  for (const cause of [
+    Object.assign(new Error('fetch failed'), { cause: { code: 'ETIMEDOUT' } }),
+    Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }),
+  ]) {
+    const fetchImpl = async () => { throw cause }
+    await assert.rejects(
+      () => refreshAccessToken('old', fetchImpl),
+      (error) => {
+        assert.equal(error.status, 502)
+        assert.equal(error.stage, 'oauth-refresh')
+        assert.equal(error.cause, cause)
+        assert.equal(error.upstreamStatus, undefined)
+        return true
+      },
+    )
+  }
 })
 
 test('getUserInfo：401 时带上 401 状态，供续期逻辑判断', async () => {

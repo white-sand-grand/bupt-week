@@ -53,6 +53,7 @@ test('登录失败达到阈值后返回 429，并带可读信息', async (t) => 
   assert.equal(body.success, false)
   assert.equal(body.stage, 'rate-limit')
   assert.match(body.msg, /稍后/)
+  assert.match(blocked.headers.get('Retry-After'), /^[1-9]\d*$/, '429 必须带 Retry-After 秒数')
 })
 
 test('限速按应用实例隔离：新实例（新进程/新 isolate）从零开始', async (t) => {
@@ -92,7 +93,7 @@ function ipContext(ip = '9.9.9.9') {
 test('反代注入的 env.clientIp 优先于连接地址：不同客户端各自分桶，不共享 127.0.0.1', async () => {
   const limiter = createLoginRateLimiter({ maxFailures: 2 })
   const handler = limiter(async () => {
-    throw new ApiError(401, { stage: 'test', msg: '密码错' })
+    throw new ApiError(401, { stage: 'cas-login', msg: '密码错' })
   })
   // Node 入口在 TRUST_PROXY=1 时注入 env.clientIp；连接地址全是反代回环。
   const context = (clientIp) => ({
@@ -112,7 +113,7 @@ test('反代注入的 env.clientIp 优先于连接地址：不同客户端各自
 test('对抗：并发失败突刺全额计数，不被读改写竞态免单', async () => {
   const limiter = createLoginRateLimiter({ maxFailures: 5 })
   const handler = limiter(async () => {
-    throw new ApiError(401, { stage: 'test', msg: '密码错' })
+    throw new ApiError(401, { stage: 'cas-login', msg: '密码错' })
   })
 
   // 20 个并发 401：旧实现里各自拿着 await 前的旧桶引用回写，
@@ -135,7 +136,7 @@ test('对抗：请求级限速按命中次数计数（不分成败），超限 4
   }
   await assert.rejects(
     () => handler(ipContext()),
-    (error) => error.status === 429,
+    (error) => error.status === 429 && error.body.retryAfter > 0,
   )
   // 不同来源互不影响
   assert.equal(await handler(ipContext('8.8.8.8')), 'ok')
@@ -209,4 +210,77 @@ test('Node 代理信任：仅回环连接可按覆写的真实 IP 分桶，不�
     assert.equal((await attempt('198.51.100.1')).status, 429)
     assert.equal((await attempt('198.51.100.2')).status, remoteAddress === '127.0.0.1' ? 401 : 429)
   }
+})
+
+test('P1-9：匿名/错误 sessionId 的 401 不消耗密码失败额度；真实密码错才累计并可 429', async () => {
+  const sessionStore = new MemorySessionStore()
+  const classStore = new MemorySessionStore()
+  const app = createBackend({
+    getSessionStore: () => sessionStore,
+    getClassStore: () => classStore,
+    allowedOrigins: [],
+  })
+  const seed = (id, username) => sessionStore.set(id, {
+    kind: 'ucloud', username, accessToken: 'tk', expiresAt: Date.now() + 3600_000,
+  })
+  await seed('creator', '2021001234')
+  await seed('joiner', '2021005678')
+  const created = await post(app, '/api/classes/create', { sessionId: 'creator', name: '限速测试班', password: 'class-pw' })
+  const { code } = (await created.json()).data
+
+  for (let i = 0; i < 12; i += 1) {
+    const res = await post(app, '/api/classes/join', { sessionId: 'nope', code, password: 'x' })
+    assert.equal(res.status, 401, `匿名第 ${i + 1} 次仍应是未登录 401，而不是 429`)
+  }
+  for (let i = 1; i <= 10; i += 1) {
+    const res = await post(app, '/api/classes/join', { sessionId: 'joiner', code, password: 'wrong-pw' })
+    assert.equal(res.status, 401, `真实错密码第 ${i} 次应放行`)
+    assert.equal((await res.json()).stage, 'class-password')
+  }
+  const blocked = await post(app, '/api/classes/join', { sessionId: 'joiner', code, password: 'wrong-pw' })
+  assert.equal(blocked.status, 429)
+  assert.match(blocked.headers.get('Retry-After') || '', /^[1-9]\d*$/)
+})
+
+test('P1-9：跨站来源在限速前被拒绝，不消耗正常用户的请求额度', async (t) => {
+  const base = 'https://backend.example'
+  const app = createBackend({
+    getSessionStore: () => new MemorySessionStore(),
+    allowedOrigins: ['https://example.org'],
+    publicBackendOrigin: base,
+  })
+  let upstreamBody = {
+    full_name: 'a/b', private: false, owner: { login: 'a' }, name: 'b', default_branch: 'main',
+  }
+  t.mock.method(globalThis, 'fetch', async () => Response.json(upstreamBody))
+  for (let i = 0; i < 61; i += 1) {
+    const res = await app.request(`${base}/api/sources/github`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ url: 'https://github.com/a/b' }),
+    })
+    assert.equal(res.status, 403, `跨站第 ${i + 1} 次应在计数前被拒绝`)
+  }
+  const allowed = await app.request(`${base}/api/sources/github`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://example.org' },
+    body: JSON.stringify({ url: 'https://github.com/a/b' }),
+  })
+  assert.equal(allowed.status, 200, '被拒绝的跨站请求不能耗尽正常来源的额度')
+
+  upstreamBody = { results: [] }
+  for (let i = 0; i < 31; i += 1) {
+    const res = await app.request(`${base}/api/sources/byrdocs/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ keyword: '概率论', type: 'all' }),
+    })
+    assert.equal(res.status, 403)
+  }
+  const search = await app.request(`${base}/api/sources/byrdocs/search`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://example.org' },
+    body: JSON.stringify({ keyword: '概率论', type: 'all' }),
+  })
+  assert.equal(search.status, 200, 'BYR 搜索的跨站拒绝也不占额度')
 })

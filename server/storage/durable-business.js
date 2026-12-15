@@ -1,7 +1,9 @@
-import { ApiError, withDeadline } from '../http.js'
+import { ApiError } from '../http.js'
+import { withUpstreamTimeout } from '../upstream.js'
 import { isLive } from './is-live.js'
 import { isLegacyBusinessKey } from './business-records.js'
 import { BusinessService } from '../services/business.js'
+import { logStructured } from '../log-redact.js'
 
 /**
  * 当前班级规模使用单个权威对象，使班级号、成员索引、授权与作业跨键原子提交。
@@ -37,13 +39,15 @@ export class BusinessObject {
       try {
         if (await this.state.storage.getAlarm() === null) await this.state.storage.setAlarm(Date.now() + 3600000)
       } catch {
-        console.warn('[business] 清理闹钟设置失败，下次请求重试')
+        logStructured('warn', 'business_alarm_failed', { stage: 'business', reason: 'alarm-set-failed' })
       }
       return Response.json({ success: true, data })
     } catch (error) {
       if (error instanceof ApiError) return Response.json(error.body, { status: error.status })
       // 不记录 RPC 正文或未知异常对象，避免授权密钥进入日志。
-      console.error('[business] 事务失败')
+      logStructured('error', 'business_transaction_failed', {
+        stage: 'business', code: 'TEMPORARILY_UNAVAILABLE',
+      })
       return Response.json({ success: false, code: 'TEMPORARILY_UNAVAILABLE', msg: '班级存储暂时不可用，请使用原幂等键重试' }, { status: 503 })
     }
   }
@@ -77,7 +81,7 @@ export class DurableBusinessClient {
     if (!this.namespace) throw new ApiError(503, { code: 'TEMPORARILY_UNAVAILABLE', msg: '未配置 BUSINESS Durable Object，班级写入尚未启用' })
     const object = this.namespace.get(this.namespace.idFromName('business-v1'))
     try {
-      return await withDeadline(this.timeoutMs, async (signal) => {
+      return await withUpstreamTimeout(this.timeoutMs, async (signal) => {
         const response = await object.fetch('https://business.internal/operation', {
           method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action, args }),

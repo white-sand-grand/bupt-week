@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto'
-import { access, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { access, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { isLive } from './is-live.js'
 import { businessRecords } from './business-records.js'
+import { derivedSessionKeys } from '../session-keys.js'
+import { logStructured } from '../log-redact.js'
 
 const isRevoked = (value) => value?.kind === 'revoked'
 
@@ -12,11 +15,21 @@ const isRevoked = (value) => value?.kind === 'revoked'
  * 目录 0700、记录 0600，均被 .gitignore 挡住；Workers 不引用此模块。
  */
 export class FileSessionStore {
-  constructor(file = resolve('.sessions.local')) {
+  constructor(file = resolve('.sessions.local'), {
+    now = () => Date.now(),
+    scanBatchSize = 100,
+    scanIntervalMs = 5 * 60_000,
+  } = {}) {
     this.file = file
     this.directory = `${file}.d`
     this.ready = null
     this.pending = new Map()
+    this.now = now
+    this.scanBatchSize = Number.isFinite(scanBatchSize) ? Math.max(0, Math.floor(scanBatchSize)) : 100
+    this.scanIntervalMs = Number.isFinite(scanIntervalMs) ? scanIntervalMs : 5 * 60_000
+    this.scanCursor = undefined
+    this.lastScanAt = 0
+    this.scanning = null
   }
 
   recordPath(id) {
@@ -36,29 +49,112 @@ export class FileSessionStore {
 
   async initialize() {
     await mkdir(this.directory, { recursive: true, mode: 0o700 })
-    let records
+    let records = null
     try {
       records = Object.entries(JSON.parse(await readFile(this.file, 'utf8')))
     } catch (error) {
-      if (error.code === 'ENOENT') return
-      // 损坏的旧文件保留供恢复；权限或 I/O 错误必须交给调用方。
-      if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error
-      console.warn(`[storage] 无法恢复 ${this.file}：${error.message}`)
-      return
-    }
-
-    for (const [id, session] of records) {
-      if (!isLive(session)) continue
-      const file = this.recordPath(id)
-      try {
-        await access(file)
-      } catch (error) {
-        if (error.code !== 'ENOENT') throw error
-        await this.write(file, JSON.stringify(session))
+      if (error.code !== 'ENOENT') {
+        // 损坏的旧文件保留供恢复；权限或 I/O 错误必须交给调用方。
+        if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error
+        logStructured('warn', 'storage_recover_failed', { stage: 'storage', reason: 'legacy-snapshot-corrupt' })
       }
     }
-    // 全部迁移成功才删旧文件；中途退出可重试，已有记录优先，不覆盖新值。
-    await unlink(this.file)
+
+    if (records) {
+      for (const [id, session] of records) {
+        if (!isLive(session, this.now())) continue
+        const file = this.recordPath(id)
+        try {
+          await access(file)
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error
+          await this.write(file, JSON.stringify(session))
+        }
+      }
+      // 全部迁移成功才删旧文件；中途退出可重试，已有记录优先，不覆盖新值。
+      await unlink(this.file)
+    }
+    // 有界启动扫描：每次只处理一批过期记录，其余交给低频扫描。
+    await this.scanExpiredBatch().catch(() => {})
+    this.lastScanAt = this.now()
+  }
+
+  async scanExpiredBatch() {
+    if (this.scanBatchSize <= 0) return 0
+    let names
+    try {
+      names = await readdir(this.directory)
+    } catch (error) {
+      if (error.code === 'ENOENT') return 0
+      throw error
+    }
+    const files = names.filter((name) => name.endsWith('.json')).sort()
+    if (files.length === 0) {
+      this.scanCursor = undefined
+      return 0
+    }
+    let start = 0
+    if (this.scanCursor) {
+      const index = files.findIndex((name) => name > this.scanCursor)
+      if (index === -1) this.scanCursor = undefined
+      else start = index
+    }
+    const batch = files.slice(start, start + this.scanBatchSize)
+    let removed = 0
+    for (const name of batch) {
+      const path = join(this.directory, name)
+      let value
+      try {
+        value = JSON.parse(await readFile(path, 'utf8'))
+      } catch {
+        continue
+      }
+      // 跳过非会话记录（例如业务快照数组）与损坏形态。
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+      if (!isLive(value, this.now())) {
+        try {
+          await unlink(path)
+          removed += 1
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error
+        }
+      }
+    }
+    this.scanCursor = start + batch.length < files.length ? batch.at(-1) : undefined
+    return removed
+  }
+
+  /** 显式清理一批过期文件（测试 / 运维用）。 */
+  async cleanupExpired() {
+    await (this.ready ||= this.initialize().catch((error) => {
+      this.ready = null
+      throw error
+    }))
+    this.lastScanAt = this.now()
+    return this.scanExpiredBatch()
+  }
+
+  maybeScanExpired() {
+    if (this.scanIntervalMs <= 0 || this.scanning) return
+    const now = this.now()
+    if (now - this.lastScanAt < this.scanIntervalMs) return
+    this.lastScanAt = now
+    this.scanning = this.scanExpiredBatch().catch(() => {}).finally(() => {
+      this.scanning = null
+    })
+  }
+
+  async check() {
+    try {
+      await (this.ready ||= this.initialize().catch((error) => {
+        this.ready = null
+        throw error
+      }))
+      await access(this.directory, constants.R_OK | constants.W_OK)
+      return true
+    } catch {
+      return false
+    }
   }
 
   run(id, operation) {
@@ -69,6 +165,7 @@ export class FileSessionStore {
         this.ready = null
         throw error
       }))
+      this.maybeScanExpired()
       return operation(this.recordPath(id))
     })
     this.pending.set(id, task)
@@ -79,31 +176,42 @@ export class FileSessionStore {
     return task
   }
 
+  async readState(id, file) {
+    let value
+    try {
+      value = JSON.parse(await readFile(file, 'utf8'))
+    } catch (error) {
+      if (error.code === 'ENOENT') return { state: 'missing' }
+      throw error
+    }
+    if (!isLive(value, this.now())) {
+      try {
+        await unlink(file)
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+      }
+
+      // 主会话过期后同步清理派生凭证键。
+      for (const key of derivedSessionKeys(id, value)) await this.delete(key)
+      return { state: 'missing' }
+    }
+    return isRevoked(value) ? { state: 'revoked' } : { state: 'live', value }
+  }
+
   async get(id) {
     if (typeof id !== 'string') return undefined
     return this.run(id, async (file) => {
-      let session
-      try {
-        session = JSON.parse(await readFile(file, 'utf8'))
-      } catch (error) {
-        if (error.code === 'ENOENT') return undefined
-        throw error
-      }
-      if (isRevoked(session)) return undefined
-      if (isLive(session)) return session
-      await unlink(file)
-      return undefined
+      const { state, value } = await this.readState(id, file)
+      return state === 'live' ? value : undefined
     })
   }
 
   async set(id, session) {
+    if (typeof id !== 'string') return undefined
     return this.run(id, async (file) => {
-      try {
-        const current = JSON.parse(await readFile(file, 'utf8'))
-        if (isRevoked(current) && session.kind !== 'byrdocs') return undefined
-      } catch (error) {
-        if (error.code !== 'ENOENT') throw error
-      }
+      const { state } = await this.readState(id, file)
+      // 撤销墓碑在有效期内阻止任何写回（包括 BYR Docs 派生凭证）。
+      if (state === 'revoked') return undefined
       await this.write(file, JSON.stringify(session))
       return session
     })
@@ -123,38 +231,53 @@ export class FileSessionStore {
   }
 
   async setIfUnchanged(id, expected, session) {
-    if (typeof id !== 'string') return false
+    if (typeof id !== 'string') return 'missing'
     return this.run(id, async (file) => {
-      let current
-      try { current = JSON.parse(await readFile(file, 'utf8')) } catch (error) {
-        if (error.code === 'ENOENT') return false
-        throw error
-      }
-      if (!current || isRevoked(current) || JSON.stringify(current) !== JSON.stringify(expected)) return false
+      const { state, value } = await this.readState(id, file)
+      if (state !== 'live') return state
+      if (JSON.stringify(value) !== JSON.stringify(expected)) return 'conflict'
       await this.write(file, JSON.stringify(session))
-      return true
+      return 'updated'
+    })
+  }
+
+  async createIfAbsent(id, session) {
+    if (typeof id !== 'string') return 'exists'
+    return this.run(id, async (file) => {
+      const { state } = await this.readState(id, file)
+      if (state !== 'missing') return 'exists'
+      await this.write(file, JSON.stringify(session))
+      return 'created'
+    })
+  }
+
+  async deleteIfUnchanged(id, expected) {
+    if (typeof id !== 'string') return 'missing'
+    return this.run(id, async (file) => {
+      const { state, value } = await this.readState(id, file)
+      if (state !== 'live') return state
+      if (JSON.stringify(value) !== JSON.stringify(expected)) return 'conflict'
+      await unlink(file)
+      return 'updated'
     })
   }
 
   async revoke(id, ttlMs = 24 * 3600000) {
     if (typeof id !== 'string') return false
     return this.run(id, async (file) => {
-      await this.write(file, JSON.stringify({ kind: 'revoked', expiresAt: Date.now() + ttlMs }))
+      await this.write(file, JSON.stringify({ kind: 'revoked', expiresAt: this.now() + ttlMs }))
       return true
     })
   }
 
   async revokeIfUnchanged(id, expected, ttlMs = 24 * 3600000) {
-    if (typeof id !== 'string') return false
+    if (typeof id !== 'string') return 'missing'
     return this.run(id, async (file) => {
-      let current
-      try { current = JSON.parse(await readFile(file, 'utf8')) } catch (error) {
-        if (error.code === 'ENOENT') return false
-        throw error
-      }
-      if (!current || isRevoked(current) || JSON.stringify(current) !== JSON.stringify(expected)) return false
-      await this.write(file, JSON.stringify({ kind: 'revoked', expiresAt: Date.now() + ttlMs }))
-      return true
+      const { state, value } = await this.readState(id, file)
+      if (state !== 'live') return state
+      if (JSON.stringify(value) !== JSON.stringify(expected)) return 'conflict'
+      await this.write(file, JSON.stringify({ kind: 'revoked', expiresAt: this.now() + ttlMs }))
+      return 'updated'
     })
   }
 }
@@ -165,9 +288,23 @@ export class FileSessionStore {
  * 同一目录只能由一个进程使用，与 FileSessionStore 的部署约束一致。
  */
 export class FileBusinessStore {
-  constructor(file = resolve('.business.local'), legacy = new FileSessionStore()) {
-    this.files = new FileSessionStore(file)
+  constructor(file = resolve('.business.local'), legacy = new FileSessionStore(), { now = () => Date.now() } = {}) {
+    this.files = new FileSessionStore(file, { now, scanBatchSize: 0 })
     this.legacy = legacy
+    this.now = now
+  }
+
+  async check() {
+    try {
+      await (this.files.ready ||= this.files.initialize().catch((error) => {
+        this.files.ready = null
+        throw error
+      }))
+      await access(this.files.directory, constants.R_OK | constants.W_OK)
+      return true
+    } catch {
+      return false
+    }
   }
 
   transaction(operation) {
@@ -179,8 +316,10 @@ export class FileBusinessStore {
         if (error.code !== 'ENOENT') throw error
       }
       const records = new Map(entries)
-      const result = await operation(businessRecords(records, (key) => this.legacy.get(key)))
-      await this.files.write(file, JSON.stringify([...records]))
+      const view = businessRecords(records, (key) => this.legacy.get(key), { now: this.now })
+      const result = await operation(view)
+      // 只有确实发生修改（set/delete、过期清理、legacy 迁移、墓碑）才写盘。
+      if (view.dirty) await this.files.write(file, JSON.stringify([...records]))
       return result
     })
   }

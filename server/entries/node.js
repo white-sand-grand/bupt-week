@@ -3,6 +3,7 @@ import { createBackend } from '../app.js'
 import { FileBusinessStore, FileSessionStore } from '../storage/file.js'
 import { createNodeHandler } from '../node-handler.js'
 import { isLoopbackHostname } from '../request-policy.js'
+import { logStructured } from '../log-redact.js'
 
 const port = Number(process.env.PORT || 8787)
 // 默认只绑回环。会话里存着上游 Cookie 和 token，不要暴露到局域网。
@@ -17,11 +18,12 @@ const allowedOrigins = String(process.env.CORS_ORIGINS || '')
   .map((origin) => origin.trim())
   .filter(Boolean)
 
-// 会话落到项目目录的 .sessions.local.d/，旧 .sessions.local 首次访问时自动迁移。
-// 班级与 Agent 授权使用独立原子快照，旧班级键从会话存储只读迁入。
-// 同一目录只由一个实例写入；学校凭证不复制到业务快照。
-const store = new FileSessionStore()
-const businessStore = new FileBusinessStore(undefined, store)
+// 数据目录独立于发布目录（DATA_DIR；未设置时退回当前工作目录，兼容旧部署）。
+// 会话与班级/Agent 授权分目录存放，学校凭证不复制到业务快照。
+// 同一目录只由一个实例写入。
+const dataDir = String(process.env.DATA_DIR || process.cwd()).replace(/[\\/]+$/, '')
+const store = new FileSessionStore(`${dataDir}/.sessions.local`)
+const businessStore = new FileBusinessStore(`${dataDir}/.business.local`, store)
 
 const app = createBackend({
   getSessionStore: () => store,
@@ -38,8 +40,8 @@ serve({
   hostname,
   port,
 }, () => {
-  console.log(`[backend] listening on http://${hostname}:${port}`)
+  logStructured('info', 'server_listening', { port })
   if (allowedOrigins.length === 0) {
-    console.log('[backend] 未设置 CORS_ORIGINS，跨域请求会被拒绝（本机同源开发不受影响）')
+    logStructured('info', 'server_cors_not_configured', { reason: 'no-cors-origins' })
   }
 })

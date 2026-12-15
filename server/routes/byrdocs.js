@@ -3,7 +3,7 @@ import { ApiError, readJson } from '../http.js'
 import { createLoginRateLimiter, createRequestRateLimiter } from '../rate-limit.js'
 import { isAdmitted } from '../admission.js'
 import { byrdocsSessionKey, downloadByrdocs, loginByrdocs, saveByrdocsSession, searchByrdocs } from '../services/byrdocs.js'
-import { revokeSession } from '../session-guard.js'
+import { removeSessionIfUnchanged } from '../session-guard.js'
 
 export function createByrdocsRoutes({ getSessionStore, allowedOrigins = [] }) {
   const routes = new Hono()
@@ -32,23 +32,38 @@ export function createByrdocsRoutes({ getSessionStore, allowedOrigins = [] }) {
     return c.json({ success: true, data: { ready: byrdocs?.kind === 'byrdocs' } })
   })
 
-  routes.post('/connect', limitLogin(async (c) => {
+  const limitedConnect = limitLogin(async (c) => {
     const { sessionId, password } = await readJson(c.req.raw)
     const { store, session } = await sessionFor(sessionId)
     const token = await loginByrdocs({ username: session.username, password })
-    // 在途认证结束时若已退出，不再写回凭证。
+    // 在途认证结束时若已退出，不再写回凭证；主会话墓碑也会挡住迟到写入。
     const latest = await store.get(sessionId)
-    if (latest?.kind !== 'ucloud' || latest.username !== session.username) throw new ApiError(401, '本站登录已结束，请重新登录')
-    await saveByrdocsSession(store, sessionId, token, session.createdAt)
+    if (!latest || latest.kind !== 'ucloud' || latest.username !== session.username
+      || latest.createdAt !== session.createdAt) throw new ApiError(401, '本站登录已结束，请重新登录')
+    let saved
+    try {
+      saved = await saveByrdocsSession(store, sessionId, token, session.createdAt)
+    } catch {
+      throw new ApiError(503, 'BYR Docs 连接状态保存失败，请稍后重试')
+    }
+    if (!saved) throw new ApiError(401, '本站登录已结束，请重新登录')
     return c.json({ success: true, data: { ready: true } })
-  }))
-
-  routes.post('/search', limitSearch(async (c) => {
+  })
+  // 先准入再限速：跨站请求在计数前就被拒绝。
+  routes.post('/connect', (c) => {
     admit(c)
+    return limitedConnect(c)
+  })
+
+  const limitedSearch = limitSearch(async (c) => {
     const { keyword, type } = await readJson(c.req.raw)
     const results = await searchByrdocs({ keyword, type })
     return c.json({ success: true, data: { results } })
-  }))
+  })
+  routes.post('/search', (c) => {
+    admit(c)
+    return limitedSearch(c)
+  })
 
   routes.post('/download', async (c) => {
     const { sessionId, key, filename } = await readJson(c.req.raw)
@@ -59,10 +74,10 @@ export function createByrdocsRoutes({ getSessionStore, allowedOrigins = [] }) {
     try {
       response = await downloadByrdocs({ token: byrdocs.token, key, filename })
     } catch (error) {
-      // 只清理失效的 ByrDocs 凭证，不清云邮；并发重连成功的凭证不能被旧失败覆盖。
+      // 只清理失效的 ByrDocs 凭证，不清云邮；条件删避免误删并发重连后的新 token，
+      // 也避免留下墓碑让别人无法重新连接。
       if (error.status === 401) {
-        const current = await store.get(byrdocsSessionKey(sessionId))
-        if (current?.token === byrdocs.token) await revokeSession(store, byrdocsSessionKey(sessionId))
+        await removeSessionIfUnchanged(store, byrdocsSessionKey(sessionId), byrdocs)
       }
       throw error
     }

@@ -89,6 +89,25 @@ test('ByrDocs：认证错误不回显上游密码，退出中的补连不能写�
   assert.equal(await store.get('byrdocs:sid'), undefined)
 })
 
+test('ByrDocs：登出后到达的补连结果不能写回，墓碑阻止后续写入', async (t) => {
+  const { app, store } = makeApp()
+  await seed(store, '')
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (String(url).endsWith('/bupt_login')) {
+      await post(app, '/api/ucloud/logout', { sessionId: 'sid' })
+    }
+    return loginUpstream(url, options)
+  })
+  const response = await post(app, '/api/sources/byrdocs/connect', { sessionId: 'sid', password: PASSWORD })
+  assert.equal(response.status, 401)
+  assert.equal(await store.get('byrdocs:sid'), undefined)
+  assert.equal(
+    await store.set('byrdocs:sid', { kind: 'byrdocs', token: TOKEN, expiresAt: Date.now() + 3600_000 }),
+    undefined,
+    '登出墓碑不能被 BYR Docs 凭证覆盖',
+  )
+})
+
 test('ByrDocs 搜索：固定公开接口、类型和 30 项上限，只映射可下载 PDF/ZIP', async () => {
   const results = await searchByrdocs({ keyword: ' 概率论 ', type: 'test', fetchImpl: async (url, options) => {
     assert.equal(url, 'https://search.byrdocs.org/api/search')

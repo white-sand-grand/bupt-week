@@ -1,4 +1,7 @@
 import { ApiError } from '../http.js'
+import { byrdocsSessionKey } from '../session-keys.js'
+
+export { byrdocsSessionKey }
 
 const ORIGIN = 'https://byrdocs.org'
 const SEARCH_URL = 'https://search.byrdocs.org/api/search'
@@ -54,14 +57,12 @@ export async function loginByrdocs({ username, password, fetchImpl = fetch }) {
   return body.token
 }
 
-export function byrdocsSessionKey(sessionId) {
-  return `byrdocs:${sessionId}`
-}
-
 export async function saveByrdocsSession(store, sessionId, token, createdAt = Date.now()) {
-  await store.set(byrdocsSessionKey(sessionId), {
+  // set 返回 undefined 表示目标键处于撤销墓碑期：不能把登出后的凭证写回去。
+  const saved = await store.set(byrdocsSessionKey(sessionId), {
     kind: 'byrdocs', token, expiresAt: createdAt + 30 * 86400000,
   })
+  return Boolean(saved)
 }
 
 export async function searchByrdocs({ keyword, type = 'all', fetchImpl = fetch }) {

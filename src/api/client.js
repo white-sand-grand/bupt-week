@@ -24,11 +24,12 @@ export function backendUrl(path) {
 }
 
 export class ApiError extends Error {
-  constructor(message, { status, stage } = {}) {
+  constructor(message, { status, stage, code } = {}) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.stage = stage
+    this.code = code
   }
 }
 
@@ -51,6 +52,7 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
     throw new ApiError(payload?.msg || `请求失败（HTTP ${response.status}）`, {
       status: response.status,
       stage: payload?.stage,
+      code: payload?.code,
     })
   }
 

@@ -1,5 +1,5 @@
 import { ApiError } from '../http.js'
-import { redactSensitive } from '../log-redact.js'
+import { fetchWithTimeout } from '../upstream.js'
 import { casAuthenticate, describeNetworkError } from './cas.js'
 import { withUserAgent } from '../user-agent.js'
 
@@ -10,21 +10,16 @@ const INFO_URL = `${API_BASE_URL}/ykt-basics/info`
 const OAUTH_AUTHORIZATION = 'Basic cG9ydGFsOnBvcnRhbF9zZWNyZXQ='
 const BUSINESS_AUTHORIZATION = 'Basic c3dvcmQ6c3dvcmRfc2VjcmV0'
 const TENANT_ID = '000000'
-
-function log(label, data = {}) {
-  console.log(`[ucloud-auth] ${label}`, redactSensitive(data))
-}
-
-async function readJsonBody(response) {
-  return response.json().catch(() => null)
-}
+const UCLOUD_TIMEOUT_MS = 25_000
 
 // ── OAuth ───────────────────────────────────────────────────────────────────
 
 async function postToken(body, fetchImpl) {
   let response
+  let payload
   try {
-    response = await fetchImpl(
+    ({ response, body: payload } = await fetchWithTimeout(
+      fetchImpl,
       TOKEN_URL,
       withUserAgent({
         method: 'POST',
@@ -35,26 +30,22 @@ async function postToken(body, fetchImpl) {
         },
         body: new URLSearchParams(body),
       }),
-    )
+      { timeoutMs: UCLOUD_TIMEOUT_MS, read: 'json' },
+    ))
   } catch (error) {
     throw new ApiError(502, {
       stage: 'oauth-connect',
       msg: `连不上云邮凭证服务（${describeNetworkError(error)}）`,
+      cause: error,
     })
   }
 
-  const payload = await readJsonBody(response)
-
-  log('oauth:token', {
-    status: response.status,
-    grant_type: body.grant_type,
-    hasAccessToken: Boolean(payload?.access_token),
-  })
-
   if (!response.ok || !payload?.access_token) {
+    // 只保留上游显式的 error code，不根据 HTTP 状态或文案猜测认证失败。
     throw new ApiError(response.status === 401 ? 401 : 502, {
       stage: 'oauth-token',
-      upstreamCode: payload?.error || (/invalid.?grant|expired|过期|consumed|已使用/i.test(String(payload?.error_description || payload?.msg || '')) ? 'invalid_grant' : ''),
+      upstreamCode: typeof payload?.error === 'string' ? payload.error : '',
+      upstreamStatus: response.status,
       msg: payload?.error_description || payload?.msg || '换取云邮凭证失败',
     })
   }
@@ -70,11 +61,32 @@ export async function refreshAccessToken(refreshToken, fetchImpl = fetch) {
   try {
     return await postToken({ grant_type: 'refresh_token', refresh_token: refreshToken }, fetchImpl)
   } catch (error) {
-    if (error instanceof ApiError && (error.status === 401 || error.upstreamCode === 'invalid_grant')) {
-      throw new ApiError(401, { stage: 'oauth-refresh', msg: error.message })
+    if (!(error instanceof ApiError)) throw error
+    const upstreamCode = error.upstreamCode
+    const upstreamStatus = error.upstreamStatus
+    const upstreamCause = error.cause || error
+    // 只有显式 invalid_grant 或 HTTP 401（且不是 invalid_client 等配置错误）才算
+    // 会话被上游拒绝；其余（invalid_request / invalid_client / 403 / 429 / 5xx /
+    // 网络错误 / 超时）都是瞬态或配置故障，保留会话，绝不伪装成 401。
+    const authRejected = upstreamCode === 'invalid_grant'
+      || (upstreamStatus === 401 && !upstreamCode)
+    if (authRejected) {
+      throw new ApiError(401, {
+        stage: 'oauth-refresh',
+        upstreamCode,
+        upstreamStatus,
+        cause: upstreamCause,
+        msg: error.message,
+      })
     }
-    if (error instanceof ApiError) throw new ApiError(502, { stage: 'oauth-refresh', msg: error.message })
-    throw error
+    const connectFailure = error.stage === 'oauth-connect'
+    throw new ApiError(502, {
+      stage: 'oauth-refresh',
+      upstreamCode,
+      upstreamStatus,
+      cause: upstreamCause,
+      msg: connectFailure ? error.message : '云邮凭证服务暂时不可用，请稍后重试',
+    })
   }
 }
 
@@ -82,8 +94,10 @@ export async function refreshAccessToken(refreshToken, fetchImpl = fetch) {
 
 export async function getUserInfo(accessToken, fetchImpl = fetch) {
   let response
+  let payload
   try {
-    response = await fetchImpl(
+    ({ response, body: payload } = await fetchWithTimeout(
+      fetchImpl,
       INFO_URL,
       withUserAgent({
         headers: {
@@ -92,26 +106,20 @@ export async function getUserInfo(accessToken, fetchImpl = fetch) {
           'Blade-Auth': accessToken,
         },
       }),
-    )
+      { timeoutMs: UCLOUD_TIMEOUT_MS, read: 'json' },
+    ))
   } catch (error) {
     throw new ApiError(502, {
       stage: 'user-info-connect',
       msg: `连不上云邮服务（${describeNetworkError(error)}）`,
+      cause: error,
     })
   }
-
-  const payload = await readJsonBody(response)
-
-  log('ucloud:info', {
-    status: response.status,
-    success: payload?.success,
-    code: payload?.code,
-    hasData: Boolean(payload?.data),
-  })
 
   if (!response.ok || payload?.success === false) {
     throw new ApiError(response.status === 401 ? 401 : 502, {
       stage: 'user-info',
+      upstreamStatus: response.status,
       msg: payload?.msg || `获取用户信息失败（HTTP ${response.status}）`,
     })
   }
@@ -149,7 +157,6 @@ export async function loginUcloudWithTicket(ticket, { username = '', fetchImpl =
     realName: info.realName || info.name || info.account || '',
   }
 
-  log('login:done', { hasUsername: Boolean(result.username), hasUserId: Boolean(result.userId) })
   return result
 }
 

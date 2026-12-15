@@ -18,8 +18,15 @@ https://<你的域名>/file/**   ← 课件/附件流式代理
 ```
 
 - 进程：Node 单实例（systemd 单元，专用低权限用户），只监听 `127.0.0.1`；
-  用 `WorkingDirectory` 把 `.sessions.local.d/`（会话）和 `.business.local.d/`
-  （班级/Agent 单快照）固定在数据目录，代码升级不碰数据
+  用 `DATA_DIR=/var/lib/bupt-week` 把 `.sessions.local.d/`（会话）与
+  `.business.local.d/`（班级/Agent 单快照）固定在发布目录之外的独立数据目录
+  （未设置 `DATA_DIR` 时兼容退回进程当前目录）；服务账号必须对该目录有写权限，
+  代码升级/回滚不碰数据
+- readiness：`/api/health` 保持 liveness；`/api/ready` 检查会话/业务存储可用性
+  （Node 文件存储 `check()` 验证目录可读写；Workers 要求 `SESSIONS` 与 `BUSINESS`
+  绑定都存在），结果缓存 5 秒，失败返回 503 且只给通用文案「服务尚未就绪」，
+  不泄露路径/绑定 ID。回环 Host 可访问 health/ready 供部署脚本探活；Worker 缺绑定
+  或配置非法时 readiness 非 200（非法配置 fail closed 返回 503）
 - 数据权限：目录 0700、记录 0600；内容含学校会话 token 与班级数据，
   备份必须加密或仅 root 可读
 - 反代：透传 `Host $host`、`X-Forwarded-Proto`、`X-Real-IP $remote_addr`；
@@ -27,11 +34,25 @@ https://<你的域名>/file/**   ← 课件/附件流式代理
 - 对外：独立 Cloudflare Tunnel（本地 ingress 文件，可部署在稳定中继机），
   **不要复用 dashboard 远程托管的共享隧道**——那种隧道的本地 config.yml ingress 会被远程配置覆盖
 - 环境变量：`NODE_ENV=production`、`HOST=127.0.0.1`、`TRUST_PROXY=1`、
-  `PUBLIC_BACKEND_ORIGIN=https://<你的域名>`、`CORS_ORIGINS`、`FRONTEND_URL`；
-  可选 `NODE_OPTIONS=--dns-result-order=ipv4first`
+  `PUBLIC_BACKEND_ORIGIN=https://<你的域名>`、`CORS_ORIGINS`、`FRONTEND_URL`、
+  `DATA_DIR=/var/lib/bupt-week`；可选 `NODE_OPTIONS=--dns-result-order=ipv4first`
 - 前端构建：**不设 `VITE_BACKEND_URL`**（同源相对路径，CSP `connect-src 'self'`）
-- 更新：`sh scripts/deploy-server.sh`（需设置 `DEPLOY_HOST`；本地测试 + 构建 + tar 上传 +
-  `npm ci --omit=dev` + 重启）
+- 更新：`sh scripts/deploy-server.sh`（需设置 `DEPLOY_HOST` 与可选的 `DATA_DIR` /
+  `REMOTE_DIR`；本地测试 + 构建 → 临时 tar 文件 + sha256 → 远端校验后解包 →
+  `npm ci --omit=dev` → 写入升级前哨兵会话/班级记录 → 切换发布目录 →
+  `systemctl restart` → 只认 `/api/ready` 精确 HTTP 200 且 JSON `success=true`
+  （302 不算成功）→ 写入并校验升级后哨兵）。`DATA_DIR` 位于发布目录内会直接拒绝；
+  首次安装无旧版本时回滚语义明确（保留 `.failed` 并停止服务，报告「无上一版本可回滚」）；
+  restart 非零或 readiness 失败立即回滚上一版本并校验哨兵记录仍在。
+- 示例 systemd 片段（数据目录独立于发布目录）：
+  ```
+  [Service]
+  User=bupt-week
+  Environment=DATA_DIR=/var/lib/bupt-week
+  Environment=HOST=127.0.0.1
+  Environment=TRUST_PROXY=1
+  ```
+  启动前确保 `/var/lib/bupt-week` 属主是服务账号（或对该目录有读写权限）。
 - 限流：Node 入口 `TRUST_PROXY=1` 时用反代覆写的 `X-Real-IP` 分桶（否则所有公网
   用户共享 127.0.0.1，10 次错密码全站锁 10 分钟）；反代层另做兜底限速
 - 后端生产业务只接受 `PUBLIC_BACKEND_ORIGIN` 的 Host；保留局域网反代入口时，
@@ -370,14 +391,42 @@ Cloudflare Workers 不受影响——它的 `fetch` 不走系统代理，直连�
 
 Node 按键异步落盘，写入成功后接口才返回；同一目录只运行一个后端进程。
 升级时旧 `.sessions.local` 会在首次访问存储时自动迁移，全部成功后删除旧文件。
-备份应保存整个 `.sessions.local.d/` 目录，迁移前则保存旧文件。
+备份应保存整个 `.sessions.local.d/` 目录与 `.business.local.d/`，迁移前则保存旧文件。
+文件存储初始化时做有界过期扫描（每批 100 个记录），之后按 5 分钟低频继续清理；
+Memory/KV L1 有容量上限（默认 1000 项，LRU 淘汰）；企微一次性上下文不进入 KV L1。
+限流桶 Map 也有容量上限（默认 1000 个来源）并带过期队列清理；移动教务整学期缓存
+并发冷请求共享同一在途 Promise。
+
+### `/file` 代理预算与超时
+
+`/file/*` 按来源 IP 限制 60 次/分钟、最多 8 个并发流（超出 429 + `Retry-After`）；
+连接超时 15 秒，传输空闲超时 60 秒（每个数据 chunk 重置，慢速大文件只要持续有
+数据就不会被总时长截断）；上游 3xx 不跟随（`redirect: manual`，直接视为上游故障）；
+响应强制 `Cache-Control: private, no-store` 并剥离上游 `Set-Cookie`。**字节预算由
+边缘（nginx / Cloudflare WAF）拦截**，应用层只做请求次数与并发限制。
 
 会话 TTL 设 7 天（与 MYUCLOUD 一致）。上游会话可能提前失效，届时提示重新登录即可，不需要更短的 TTL。
+
+### 结构化日志与降级计数
+
+Node / Workers 共用 `server/log-redact.js`，日志是单行 JSON，字段严格白名单：
+`ts`、`level`、`event`、`requestId`、`method`、`route`、`status`、`stage`、`code`、
+`durationMs`、`reason`、`count`、`retryAfter`、`upstreamStatus`、`upstreamCode`、`port`。
+请求日志只记录 5xx（`error`）、429（`rate_limit`）与静默降级（`degraded`）；
+`route` 取 Hono 路由模板（如 `/api/agent/v1/classes/:classId/assignments`、`/file/*`，
+未匹配为 `/*`），不记录 raw URL/query、请求体、请求头、原始异常 message/stack。
+日志不记录 password、学号、sessionId、token、cookie、Agent Key 或签名 URL，也不做
+凭证前后缀截断脱敏——凭证片段同样不允许落盘。`requestId` 每次请求随机生成，
+同一次请求的 5xx/429/降级日志共用该 ID。降级 `reason` 包括 `course-list-failed`、
+`course-fetch-failed`、`subrequest-budget`、`jwgl-*`、`byrdocs-unavailable` 等；
+`count` 是该 reason 在当前进程内的累计降级次数（Node 单实例可直接观测，Workers
+多 isolate 各自计数）。
 
 ### 登录限速
 
 三个登录接口（`/api/auth/login`、`/api/ucloud/login`、`/api/jwgl/login`）内置了
-进程内限速：同一来源 IP 10 分钟内密码错 10 次后返回 429。它挡的是单一来源的
+进程内限速：同一来源 IP 10 分钟内密码错 10 次后返回 429（只统计明确密码失败阶段，
+未登录/错 sessionId/来源拒绝不占额度；429 带 `Retry-After`）。它挡的是单一来源的
 低成本爆破；分布式攻击、以及 Workers 多 isolate 各自计数的问题，应用层挡不住。
 
 另外五个匿名入口每次命中都会写一条 KV、打第三方或流式转发大文件，应用层已按
@@ -387,6 +436,14 @@ Node 按键异步落盘，写入成功后接口才返回；同一目录只运行
 （20 次/分钟，单文件可达 100 MB）、`/api/byrdocs/search`（30 次/分钟）。
 这些路径还带来源准入：请求只要带 Origin/Referer 就必须命中前端白名单，挡住把
 接口当免费外链挂到别的站点；非浏览器直连不受准入约束，靠限速与 WAF 兜底。
+
+GitHub 资料源另在 `server/services/github.js` 统一执行按后端实例共享的 **50 次/小时**
+预算（覆盖 sources、班级资料源与 Agent 三条路径），实际出站前原子预留：每次出站扣
+1 次，下载的 contents + blob 两次出站扣 2 次（contents 元数据 60 秒缓存命中时只扣
+blob 1 次）。参数校验失败与缓存命中不扣额；已发出的出站请求即使失败（网络错误、
+404/422、上游限流）也扣额。额度耗尽或上游限流返回 429 并带 `Retry-After`。
+该预算是 Node 单实例进程内计数；Workers 多 isolate 不共享，需要 Durable Object 或
+边缘 WAF，不能用最终一致的 KV 做精确预算。浏览器侧另受每 IP 限速兜底。
 
 上线后建议在 Cloudflare 控制台给后端域名加 **WAF 限速规则**（同 IP 对以下
 八个路径限速），作为外层兜底：`/api/auth/login`、`/api/ucloud/login`、
@@ -407,7 +464,7 @@ Workers 使用 Cloudflare 覆写的来源头。
 - [ ] 配置 Host / 回环健康检查成功，未知 Host 的 start/callback 在访问 CAS 前拒绝
 - [ ] 无痕窗口打开 Pages 地址，登录 → 看课表 → 看作业 → 点跳转按钮，全通
 - [ ] 跳转按钮打开的云邮页面确实是**那一门作业**的提交页，不是列表页也不是首页
-- [ ] 后端日志里没有出现密码或完整 token（只允许长度和前后的 redact 形式）
+- [ ] 后端日志为字段白名单 JSON，不含密码、学号、sessionId、完整或片段 token/cookie、Agent Key 或签名 URL；5xx/429/降级日志含 requestId、route、status 与 stage 或 code
 
 ## 8. 浏览器测试
 

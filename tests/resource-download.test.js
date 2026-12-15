@@ -72,6 +72,14 @@ test('resolveResourceDownload：上游 success=false 时透出 msg', async (t) =
   )
 })
 
+test('resolveResourceDownload：上游 401 保持 401 + ucloud-auth，供业务路由刷新重试', async () => {
+  const fetchImpl = async () => jsonResponse({ msg: 'token 过期' }, 401)
+  await assert.rejects(
+    () => resolveResourceDownload({ token: 't', resourceId: 'r', fetchImpl }),
+    (error) => error.status === 401 && error.stage === 'ucloud-auth',
+  )
+})
+
 test('resolveResourceDownload：上游返回非 200 时透出状态码', async () => {
   const fetchImpl = async () => jsonResponse({ msg: 'boom' }, 503)
   await assert.rejects(

@@ -165,7 +165,11 @@ test('Worker：初始化缺失/非法配置失败；客户端转发信任信号�
     assert.equal(response.headers.get('Cache-Control'), 'no-store')
   }
   assert.equal(errors.mock.callCount(), 4)
-  for (const call of errors.mock.calls) assert.match(call.arguments[1], /PUBLIC_BACKEND_ORIGIN|CORS_ORIGINS|FRONTEND_URL/)
+  for (const call of errors.mock.calls) {
+    const record = JSON.parse(call.arguments[0])
+    assert.equal(record.code, 'INVALID_CONFIG')
+    assert.match(record.reason, /PUBLIC_BACKEND_ORIGIN|CORS_ORIGINS|FRONTEND_URL/)
+  }
   const upstream = mockCas(t)
   const { default: worker } = await import('../server/entries/worker.js?trusted-origin')
   const env = { PUBLIC_BACKEND_ORIGIN: PUBLIC_ORIGIN, TRUST_PROXY: '1',

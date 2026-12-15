@@ -56,15 +56,17 @@ test('MemorySessionStore：过期的会话读不到', async () => {
   assert.equal(await store.get('a'), undefined)
 })
 
-test('MemorySessionStore：条件写不会覆盖新快照，撤销墓碑阻止迟到写回', async () => {
+test('MemorySessionStore：条件写返回明确状态，撤销墓碑阻止迟到写回', async () => {
   const store = new MemorySessionStore()
   const original = makeSession({ accessToken: 'old' })
+  assert.equal(await store.setIfUnchanged('sid', original, { ...original, accessToken: 'new' }), 'missing')
   await store.set('sid', original)
-  assert.equal(await store.setIfUnchanged('sid', original, { ...original, accessToken: 'new' }), true)
-  assert.equal(await store.setIfUnchanged('sid', original, { ...original, accessToken: 'late' }), false)
+  assert.equal(await store.setIfUnchanged('sid', original, { ...original, accessToken: 'new' }), 'updated')
+  const current = await store.get('sid')
+  assert.equal(await store.setIfUnchanged('sid', original, { ...original, accessToken: 'late' }), 'conflict')
   assert.equal(await store.revoke('sid'), true)
   assert.equal(await store.get('sid'), undefined)
-  assert.equal(await store.setIfUnchanged('sid', { ...original, accessToken: 'new' }, { ...original, accessToken: 'revived' }), false)
+  assert.equal(await store.setIfUnchanged('sid', current, { ...original, accessToken: 'revived' }), 'revoked')
 })
 
 test('FileSessionStore：跨实例恢复，且文件权限为 0600', async () => {
@@ -254,3 +256,75 @@ test('KvSessionStore：非字符串键当不存在（畸形 sessionId 走 401 �
 test('KvSessionStore：没有 KV 绑定时应立刻报错', () => {
   assert.throws(() => new KvSessionStore(null), /KV namespace/)
 })
+
+const STORE_FACTORIES = [
+  ['MemorySessionStore', () => ({ store: new MemorySessionStore() })],
+  ['FileSessionStore', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bupt-week-contract-'))
+    return {
+      store: new FileSessionStore(join(dir, '.sessions.local')),
+      cleanup: () => rmSync(dir, { recursive: true, force: true }),
+    }
+  }],
+  ['KvSessionStore', () => ({ store: new KvSessionStore(new FakeKv()) })],
+]
+
+for (const [name, create] of STORE_FACTORIES) {
+  test(`${name}：条件写区分 missing / conflict / revoked / updated，墓碑阻止任何写回`, async () => {
+    const { store, cleanup } = create()
+    try {
+      const original = makeSession({ accessToken: 'old' })
+      const other = { ...original, accessToken: 'other' }
+      const next = { ...original, accessToken: 'new' }
+      assert.equal(await store.createIfAbsent('created-key', original), 'created')
+      assert.equal(await store.createIfAbsent('created-key', other), 'exists')
+      assert.equal((await store.get('created-key')).accessToken, 'old')
+      assert.equal(await store.deleteIfUnchanged('created-key', original), 'updated')
+      assert.equal(await store.setIfUnchanged('sid', original, next), 'missing')
+      assert.equal(await store.deleteIfUnchanged('sid', original), 'missing')
+      assert.equal(await store.revokeIfUnchanged('sid', original), 'missing')
+
+      await store.set('sid', original)
+      assert.equal(await store.setIfUnchanged('sid', other, next), 'conflict')
+      assert.equal(await store.deleteIfUnchanged('sid', other), 'conflict')
+      assert.equal(await store.revokeIfUnchanged('sid', other), 'conflict')
+      assert.equal(await store.setIfUnchanged('sid', original, next), 'updated')
+      assert.equal((await store.get('sid')).accessToken, 'new')
+      assert.equal(await store.deleteIfUnchanged('sid', next), 'updated')
+      assert.equal(await store.get('sid'), undefined)
+
+      await store.set('sid', original)
+      assert.equal(await store.revokeIfUnchanged('sid', original), 'updated')
+      assert.equal(await store.setIfUnchanged('sid', original, next), 'revoked')
+      assert.equal(await store.revokeIfUnchanged('sid', original), 'revoked')
+      assert.equal(await store.deleteIfUnchanged('sid', original), 'revoked')
+      // 旧实现放行 byrdocs 覆盖墓碑：必须堵住，登出后迟到写回不能复活任何 kind。
+      assert.equal(await store.set('sid', { kind: 'byrdocs', token: 't', expiresAt: Date.now() + TTL }), undefined)
+      assert.equal(await store.get('sid'), undefined)
+
+      await store.revoke('byrdocs:sid')
+      assert.equal(await store.set('byrdocs:sid', { kind: 'byrdocs', token: 't', expiresAt: Date.now() + TTL }), undefined)
+      assert.equal(await store.get('byrdocs:sid'), undefined)
+    } finally {
+      cleanup?.()
+    }
+  })
+
+  test(`${name}：主会话过期同步清理派生凭证，过期墓碑不再阻止写入`, async () => {
+    const { store, cleanup } = create()
+    try {
+      await store.set('exp', { kind: 'ucloud', accessToken: 'a', expiresAt: Date.now() - 1 })
+      await store.set('byrdocs:exp', { kind: 'byrdocs', token: 't', expiresAt: Date.now() + TTL })
+      assert.equal(await store.get('exp'), undefined)
+      assert.equal(await store.get('byrdocs:exp'), undefined)
+
+      await store.revoke('tomb', 5)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const fresh = makeSession()
+      assert.equal(await store.set('tomb', fresh), fresh)
+      assert.equal((await store.get('tomb')).cookies, 'JSESSIONID=abc')
+    } finally {
+      cleanup?.()
+    }
+  })
+}

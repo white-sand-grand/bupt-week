@@ -170,7 +170,7 @@ test('POST /api/ucloud/session：续期也失败时删掉会话并报 401', asyn
   t.mock.method(globalThis, 'fetch', async () => {
     step += 1
     if (step === 1) return json({ msg: 'token 过期' }, 401) // 探测 → 401，触发续期
-    return json({ error_description: 'refresh 也过期' }, 400) // 续期被拒
+    return json({ error: 'invalid_grant', error_description: 'refresh 也过期' }, 400) // 续期被拒
   })
 
   const response = await post(app, '/api/ucloud/session', { sessionId: 'sid' })

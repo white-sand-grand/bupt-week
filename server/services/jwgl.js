@@ -1,7 +1,9 @@
 import { ApiError } from '../http.js'
+import { fetchWithTimeout, isUpstreamTimeout } from '../upstream.js'
 import { mergeCookies } from './cas.js'
 
 const JWGL_BASE = 'https://jwgl.bupt.edu.cn'
+const JWGL_TIMEOUT_MS = 25_000
 
 /**
  * jwgl-connect（连不上教务系统）的统一文案。
@@ -108,12 +110,15 @@ export async function loginJwgl({ username = '', password = '', fetchImpl = fetc
   // 1. 拿初始 Cookie
   let cookies = ''
   try {
-    const first = await fetchImpl(`${JWGL_BASE}/jsxsd/`, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-    })
+    const { response: first } = await fetchWithTimeout(
+      fetchImpl,
+      `${JWGL_BASE}/jsxsd/`,
+      { headers: { 'User-Agent': 'Mozilla/5.0' } },
+      { timeoutMs: JWGL_TIMEOUT_MS, read: 'text' },
+    )
     cookies = parseSetCookies(first)
-  } catch {
-    throw new ApiError(502, { stage: 'jwgl-connect', msg: JWGL_UNREACHABLE_MSG })
+  } catch (error) {
+    throw new ApiError(502, { stage: 'jwgl-connect', msg: JWGL_UNREACHABLE_MSG, cause: error })
   }
 
   // 2. 提交。密码字段留空，真密码在 encoded 里
@@ -121,18 +126,27 @@ export async function loginJwgl({ username = '', password = '', fetchImpl = fetc
   let second
   let cookies2 = cookies
   try {
-    second = await fetchImpl(`${JWGL_BASE}/jsxsd/xk/LoginToXk`, {
-      method: 'POST',
-      headers: buildHeaders(cookies, {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Origin: JWGL_BASE,
-        Referer: `${JWGL_BASE}/jsxsd/`,
-      }),
-      body: new URLSearchParams({ userAccount: username, userPassword: '', encoded }).toString(),
-    })
+    ({ response: second } = await fetchWithTimeout(
+      fetchImpl,
+      `${JWGL_BASE}/jsxsd/xk/LoginToXk`,
+      {
+        method: 'POST',
+        headers: buildHeaders(cookies, {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Origin: JWGL_BASE,
+          Referer: `${JWGL_BASE}/jsxsd/`,
+        }),
+        body: new URLSearchParams({ userAccount: username, userPassword: '', encoded }).toString(),
+      },
+      { timeoutMs: JWGL_TIMEOUT_MS, read: 'text' },
+    ))
     cookies2 = mergeCookies(cookies, parseSetCookies(second))
-  } catch {
-    throw new ApiError(502, { stage: 'jwgl-login', msg: '教务系统登录请求失败，请稍后重试' })
+  } catch (error) {
+    throw new ApiError(502, {
+      stage: 'jwgl-login',
+      msg: isUpstreamTimeout(error) ? '教务系统登录超时，请稍后重试' : '教务系统登录请求失败，请稍后重试',
+      cause: error,
+    })
   }
 
   // 3. 用一个需要登录的页面验证是否真的登进去了
@@ -140,13 +154,19 @@ export async function loginJwgl({ username = '', password = '', fetchImpl = fetc
   let html = ''
   let cookies3 = cookies2
   try {
-    third = await fetchImpl(`${JWGL_BASE}/jsxsd/xspj/xspj_find.do`, {
-      headers: buildHeaders(cookies2, { Referer: `${JWGL_BASE}/jsxsd/` }),
-    })
-    html = await third.text()
+    ({ response: third, body: html } = await fetchWithTimeout(
+      fetchImpl,
+      `${JWGL_BASE}/jsxsd/xspj/xspj_find.do`,
+      { headers: buildHeaders(cookies2, { Referer: `${JWGL_BASE}/jsxsd/` }) },
+      { timeoutMs: JWGL_TIMEOUT_MS, read: 'text' },
+    ))
     cookies3 = mergeCookies(cookies2, parseSetCookies(third))
-  } catch {
-    throw new ApiError(502, { stage: 'jwgl-verify', msg: '教务系统验证请求失败，请稍后重试' })
+  } catch (error) {
+    throw new ApiError(502, {
+      stage: 'jwgl-verify',
+      msg: isUpstreamTimeout(error) ? '教务系统验证超时，请稍后重试' : '教务系统验证请求失败，请稍后重试',
+      cause: error,
+    })
   }
 
   if (!third.ok) {
@@ -179,12 +199,18 @@ export async function validateJwglSession(cookies, fetchImpl = fetch) {
   let response
   let body = ''
   try {
-    response = await fetchImpl(`${JWGL_BASE}/jsxsd/xspj/xspj_find.do`, {
-      headers: buildHeaders(cookies, { Referer: `${JWGL_BASE}/jsxsd/` }),
+    ({ response, body } = await fetchWithTimeout(
+      fetchImpl,
+      `${JWGL_BASE}/jsxsd/xspj/xspj_find.do`,
+      { headers: buildHeaders(cookies, { Referer: `${JWGL_BASE}/jsxsd/` }) },
+      { timeoutMs: JWGL_TIMEOUT_MS, read: 'text' },
+    ))
+  } catch (error) {
+    throw new ApiError(502, {
+      stage: 'jwgl-verify',
+      msg: isUpstreamTimeout(error) ? '教务系统响应超时，请稍后重试' : '无法连接教务系统',
+      cause: error,
     })
-    body = await response.text()
-  } catch {
-    throw new ApiError(502, { stage: 'jwgl-verify', msg: '无法连接教务系统' })
   }
 
   if (response.status === 401 || response.status === 403 || isLoginPage(body)) {
@@ -221,12 +247,14 @@ export async function loginJwglWithTicket(ticket, fetchImpl = fetch) {
 
   let first
   try {
-    first = await fetchImpl(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      redirect: 'manual',
-    })
-  } catch {
-    throw new ApiError(502, { stage: 'jwgl-connect', msg: JWGL_UNREACHABLE_MSG })
+    ({ response: first } = await fetchWithTimeout(
+      fetchImpl,
+      url,
+      { headers: { 'User-Agent': 'Mozilla/5.0' }, redirect: 'manual' },
+      { timeoutMs: JWGL_TIMEOUT_MS, read: 'text' },
+    ))
+  } catch (error) {
+    throw new ApiError(502, { stage: 'jwgl-connect', msg: JWGL_UNREACHABLE_MSG, cause: error })
   }
 
   let cookies = parseSetCookies(first)
@@ -235,10 +263,15 @@ export async function loginJwglWithTicket(ticket, fetchImpl = fetch) {
   const location = first.headers.get('location') || ''
   if (location && first.status >= 300 && first.status < 400) {
     try {
-      const next = await fetchImpl(new URL(location).toString(), {
-        headers: buildHeaders(cookies, { 'User-Agent': 'Mozilla/5.0' }),
-        redirect: 'manual',
-      })
+      const { response: next } = await fetchWithTimeout(
+        fetchImpl,
+        new URL(location).toString(),
+        {
+          headers: buildHeaders(cookies, { 'User-Agent': 'Mozilla/5.0' }),
+          redirect: 'manual',
+        },
+        { timeoutMs: JWGL_TIMEOUT_MS, read: 'none' },
+      )
       cookies = mergeCookies(cookies, parseSetCookies(next))
     } catch {
       // 跟不动就算了，下面用已有 Cookie 验证

@@ -15,8 +15,23 @@ export function requiredText(value, max, label) {
   return clean
 }
 
-export async function saveRecord(store, key, value) {
-  await store.set(key, { ...value, expiresAt: Date.now() + YEAR })
+export async function saveRecord(store, key, value, expiresAt = value?.expiresAt ?? Date.now() + YEAR) {
+  await store.set(key, { ...value, expiresAt })
+}
+
+/** user:*:classes 索引的到期时间至少取所引用班级主记录的最大 expiresAt。 */
+async function saveUserIndex(store, username, ids, extraExpiresAt = 0) {
+  let expiresAt = extraExpiresAt
+  let found = Boolean(extraExpiresAt)
+  for (const id of ids) {
+    const record = await store.get(`class:${id}`)
+    if (record && Number.isFinite(record.expiresAt)) {
+      found = true
+      expiresAt = Math.max(expiresAt, record.expiresAt)
+    }
+  }
+  if (!found) expiresAt = Date.now() + YEAR
+  await saveRecord(store, `user:${username}:classes`, { ids }, expiresAt)
 }
 
 export function validPassword(password) {
@@ -78,7 +93,7 @@ export class ClassRecords {
     const ids = (await this.store.get(`user:${this.username}:classes`))?.ids || []
     const alive = []
     for (const id of ids) if (await this.store.get(`class:${id}`)) alive.push(id)
-    if (alive.length !== ids.length) await saveRecord(this.store, `user:${this.username}:classes`, { ids: alive })
+    if (alive.length !== ids.length) await saveUserIndex(this.store, this.username, alive)
     return alive
   }
 
@@ -108,10 +123,14 @@ export class ClassRecords {
     if (!code) throw new ApiError(503, { msg: '班级号暂时无法分配，请重试', code: 'TEMPORARILY_UNAVAILABLE' })
     const salt = await newSalt()
     const passHash = await hashPassword(input.password, salt)
-    await saveRecord(this.store, `class:${classId}`, { id: classId, code, name, salt, passHash, createdBy: this.username, createdAt: Date.now() })
-    await saveRecord(this.store, `class:${classId}:members`, { members: [this.username] })
-    await saveRecord(this.store, `code:${code}`, { classId })
-    await saveRecord(this.store, `user:${this.username}:classes`, { ids: [...mine, classId] })
+    const createdAt = Date.now()
+    const expiresAt = createdAt + YEAR
+    await saveRecord(this.store, `class:${classId}`, {
+      id: classId, code, name, salt, passHash, createdBy: this.username, createdAt,
+    }, expiresAt)
+    await saveRecord(this.store, `class:${classId}:members`, { members: [this.username] }, expiresAt)
+    await saveRecord(this.store, `code:${code}`, { classId }, expiresAt)
+    await saveUserIndex(this.store, this.username, [...mine, classId], expiresAt)
     return { classId, code, name }
   }
 
@@ -130,8 +149,9 @@ export class ClassRecords {
     if (!members.includes(this.username) && members.length >= 100) throw inputError('这个班级人数已满（100 人）')
     if (!mine.includes(record.id) && mine.length >= 8) throw inputError('最多加入 8 个班级')
     if (dryRun) return { dryRun: true, classId: record.id, name: record.name }
-    await saveRecord(this.store, `class:${record.id}:members`, { members: [...new Set([...members, this.username])] })
-    await saveRecord(this.store, `user:${this.username}:classes`, { ids: [...new Set([...mine, record.id])] })
+    const nextIds = [...new Set([...mine, record.id])]
+    await saveRecord(this.store, `class:${record.id}:members`, { members: [...new Set([...members, this.username])] }, record.expiresAt)
+    await saveUserIndex(this.store, this.username, nextIds, record.expiresAt)
     return { classId: record.id, name: record.name }
   }
 
@@ -143,7 +163,7 @@ export class ClassRecords {
     validPassword(input.password)
     const salt = await newSalt()
     const passHash = await hashPassword(input.password, salt)
-    await saveRecord(this.store, `class:${classId}`, { ...record, salt, passHash })
+    await saveRecord(this.store, `class:${classId}`, { ...record, salt, passHash }, record.expiresAt)
     return { classId }
   }
 
@@ -159,7 +179,7 @@ export class ClassRecords {
   }
 
   async addAssignment(classId, input, { dryRun = false, explicit = false, grant } = {}) {
-    await this.load(classId)
+    const record = await this.load(classId)
     const clean = assignmentInput(input, explicit)
     const externalId = input.externalId === undefined ? '' : requiredText(input.externalId, 128, '外部记录标识')
     const assignments = await this.assignments(classId)
@@ -175,7 +195,7 @@ export class ClassRecords {
     await saveRecord(this.store, `class:${classId}:assigns`, { assignments: [...assignments, {
       id: assignmentId, ...clean, externalId, createdBy: this.username, createdAt: Date.now(),
       createdVia: grant ? 'agent' : 'web', ...(grant ? { automationId: grant.id, automationName: grant.name } : {}),
-    }] })
+    }] }, record.expiresAt)
     return { assignmentId, classId, subject: clean.subject, deadline, replayed: false }
   }
 
@@ -187,7 +207,7 @@ export class ClassRecords {
     if (target.createdBy !== this.username && record.createdBy !== this.username) {
       throw new ApiError(403, { stage: 'class-member', msg: '只有班级创建者或录入者可以删除这条作业' })
     }
-    await saveRecord(this.store, `class:${classId}:assigns`, { assignments: assignments.filter((item) => item.id !== assignmentId) })
+    await saveRecord(this.store, `class:${classId}:assigns`, { assignments: assignments.filter((item) => item.id !== assignmentId) }, record.expiresAt)
     return {}
   }
 
@@ -197,7 +217,7 @@ export class ClassRecords {
     for (const username of await this.members(classId)) {
       const key = `user:${username}:classes`
       const ids = ((await this.store.get(key))?.ids || []).filter((id) => id !== classId)
-      if (ids.length) await saveRecord(this.store, key, { ids })
+      if (ids.length) await saveUserIndex(this.store, username, ids)
       else await this.store.delete(key)
     }
     for (const key of [`class:${classId}`, `class:${classId}:assigns`, `class:${classId}:members`, `class:${classId}:sources`, `code:${record.code}`]) {
@@ -212,7 +232,8 @@ export class ClassRecords {
   }
 
   async addSource(classId, source, { dryRun = false, grant } = {}) {
-    const { sources } = await this.listSources(classId)
+    const record = await this.load(classId)
+    const { sources } = { sources: (await this.store.get(`class:${classId}:sources`))?.sources || [] }
     const existing = sources.find((item) => item.type === source.type
       && (item.type === 'github' ? item.url.toLowerCase() === source.url.toLowerCase() : item.url === source.url))
     if (!existing && sources.length >= 100) throw inputError('这个班级的资料源已到上限（100 条）')
@@ -220,17 +241,17 @@ export class ClassRecords {
     if (existing) return { source: existing, replayed: true }
     const saved = { ...source, id: crypto.randomUUID(), createdBy: this.username, createdAt: Date.now(),
       createdVia: grant ? 'agent' : 'web', ...(grant ? { automationId: grant.id, automationName: grant.name } : {}) }
-    await saveRecord(this.store, `class:${classId}:sources`, { sources: [...sources, saved] })
+    await saveRecord(this.store, `class:${classId}:sources`, { sources: [...sources, saved] }, record.expiresAt)
     return { source: saved, replayed: false }
   }
 
   async removeSource(classId, sourceId) {
     const record = await this.load(classId)
-    const { sources } = await this.listSources(classId)
+    const { sources } = { sources: (await this.store.get(`class:${classId}:sources`))?.sources || [] }
     const source = sources.find((item) => item.id === sourceId)
     if (!source) throw new ApiError(404, { msg: '资料源不存在' })
     if (source.createdBy !== this.username && record.createdBy !== this.username) throw new ApiError(403, { msg: '只有班级创建者或添加者可以移除资料源' })
-    await saveRecord(this.store, `class:${classId}:sources`, { sources: sources.filter((item) => item.id !== sourceId) })
+    await saveRecord(this.store, `class:${classId}:sources`, { sources: sources.filter((item) => item.id !== sourceId) }, record.expiresAt)
     return {}
   }
 }

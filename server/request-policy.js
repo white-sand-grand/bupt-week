@@ -1,5 +1,11 @@
 import { ApiError } from './http.js'
 
+function configError(message, field) {
+  const error = new Error(message)
+  error.field = field
+  return error
+}
+
 function httpUrl(value, name) {
   try {
     if (typeof value !== 'string' || /[\s\\]/.test(value)) throw new Error()
@@ -8,18 +14,22 @@ function httpUrl(value, name) {
       || !url.hostname || url.hostname.endsWith('.') || value.includes('?') || value.includes('#')) throw new Error()
     return url
   } catch {
-    throw new Error(`${name} 必须是有效的 HTTP(S) 地址，不能含凭证、查询参数或片段`)
+    throw configError(`${name} 必须是有效的 HTTP(S) 地址，不能含凭证、查询参数或片段`, name)
   }
 }
 
 function pureOrigin(value, name) {
   const url = httpUrl(value, name)
-  if (!/^https?:\/\/[^/]+$/i.test(value)) throw new Error(`${name} 只能填写协议、主机和可选端口，不能带路径或尾斜杠`)
+  if (!/^https?:\/\/[^/]+$/i.test(value)) {
+    throw configError(`${name} 只能填写协议、主机和可选端口，不能带路径或尾斜杠`, name)
+  }
   return url.origin
 }
 
 export function validateBackendConfig({ publicBackendOrigin, allowedOrigins, frontendUrl, requirePublicOrigin }) {
-  if (requirePublicOrigin && !publicBackendOrigin) throw new Error('生产环境必须配置 PUBLIC_BACKEND_ORIGIN')
+  if (requirePublicOrigin && !publicBackendOrigin) {
+    throw configError('生产环境必须配置 PUBLIC_BACKEND_ORIGIN', 'PUBLIC_BACKEND_ORIGIN')
+  }
   return {
     publicBackendOrigin: publicBackendOrigin ? pureOrigin(publicBackendOrigin, 'PUBLIC_BACKEND_ORIGIN') : '',
     allowedOrigins: allowedOrigins.map((value) => pureOrigin(value, 'CORS_ORIGINS')),
@@ -60,8 +70,9 @@ export function backendRequestPolicy(publicBackendOrigin) {
     const host = normalizedHost(header || url.host, configured?.protocol || url.protocol)
     const sameHost = !header || normalizedHost(header, url.protocol) === normalizedHost(url.host, url.protocol)
     const loopback = isLoopbackHostname(url.hostname)
-    // 部署脚本直连回环探活；该例外不覆盖登录、文件或任何业务路径。
-    const localHealth = loopback && c.req.path === '/api/health' && ['GET', 'HEAD'].includes(c.req.method)
+    // 部署脚本直连回环探活（liveness / readiness）；该例外不覆盖登录、文件或任何业务路径。
+    const localHealth = loopback && (c.req.path === '/api/health' || c.req.path === '/api/ready')
+      && ['GET', 'HEAD'].includes(c.req.method)
     if (!['http:', 'https:'].includes(url.protocol) || !host || !sameHost
       || (configured ? host !== configured.host && !localHealth : !loopback)) {
       throw new ApiError(403, '请求 Host 不在后端白名单内')

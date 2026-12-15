@@ -1,8 +1,10 @@
 import { ApiError } from '../http.js'
+import { fetchWithTimeout, isUpstreamTimeout } from '../upstream.js'
 
 const API_ORIGIN = 'https://apiucloud.bupt.edu.cn'
 const BUSINESS_AUTH = 'Basic c3dvcmQ6c3dvcmRfc2VjcmV0'
 const TENANT_ID = '000000'
+const RESOURCE_TIMEOUT_MS = 25_000
 
 /**
  * 云邮附件直链 → 本站 /file 代理路径。
@@ -38,31 +40,41 @@ export async function resolveResourceDownload({ token, resourceId, fetchImpl = f
 
   const url = `${API_ORIGIN}/blade-source/resource/preview-url?resourceId=${encodeURIComponent(resourceId)}`
 
+  let response
   let body
   try {
-    const response = await fetchImpl(url, {
+    ({ response, body } = await fetchWithTimeout(fetchImpl, url, {
       headers: {
         'Blade-Auth': token,
         Authorization: BUSINESS_AUTH,
         'Tenant-Id': TENANT_ID,
       },
-    })
-    body = await response.json().catch(() => null)
+    }, { timeoutMs: RESOURCE_TIMEOUT_MS, read: 'json' }))
+    if (response.status === 401) {
+      throw new ApiError(401, { stage: 'ucloud-auth', msg: '云邮登录已过期，请重新登录' })
+    }
     if (!response.ok) {
-      throw new ApiError(502, `获取附件地址失败（HTTP ${response.status}）`)
+      throw new ApiError(502, { stage: 'ucloud-resource', msg: `获取附件地址失败（HTTP ${response.status}）` })
     }
   } catch (error) {
     if (error instanceof ApiError) throw error
-    throw new ApiError(502, `无法连接上游服务 ${API_ORIGIN.replace(/^https?:\/\//, '')}`)
+    if (isUpstreamTimeout(error)) {
+      throw new ApiError(502, { stage: 'ucloud-resource', msg: '获取附件地址超时，请稍后重试', cause: error })
+    }
+    throw new ApiError(502, {
+      stage: 'ucloud-resource',
+      msg: `无法连接上游服务 ${API_ORIGIN.replace(/^https?:\/\//, '')}`,
+      cause: error,
+    })
   }
 
   if (!body || body.success === false || (body.code !== undefined && body.code !== 200)) {
-    throw new ApiError(502, `获取附件地址失败：${body?.msg || '上游返回异常'}`)
+    throw new ApiError(502, { stage: 'ucloud-resource', msg: `获取附件地址失败：${body?.msg || '上游返回异常'}` })
   }
 
   const fileUrl = toFileProxyPath(body?.data?.previewUrl || '')
   if (!fileUrl) {
-    throw new ApiError(502, '附件地址不在文件存储域名上，暂时无法下载')
+    throw new ApiError(502, { stage: 'ucloud-resource', msg: '附件地址不在文件存储域名上，暂时无法下载' })
   }
 
   return fileUrl
