@@ -165,6 +165,41 @@ test('P1-4：明确未发送 / 明确拒绝会释放占位，后续可重新提�
   assert.equal((await store.get(intentKey)).state, 'confirmed')
 })
 
+test('P0：提交 POST 5xx 或 200 不可解析响应进入 unknown，不释放提交意图', async (t) => {
+  let mode = '502'
+  let submitCalls = 0
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const target = String(url)
+    if (target.includes('/work/submit-view?')) {
+      return json({ code: 200, success: true, data: { assignmentStatus: 99 } })
+    }
+    if (target.includes('/work/detail?')) return json({ code: 200, success: true, data: { assignmentType: 1 } })
+    if (target.endsWith('/work/submit')) {
+      submitCalls += 1
+      if (mode === '502') return json({ msg: 'bad gateway' }, 502)
+      return new Response('<!DOCTYPE html>not json', { status: 200, headers: { 'Content-Type': 'text/html' } })
+    }
+    throw new Error(`unexpected ${target}`)
+  })
+
+  for (const nextMode of ['502', '200-bad']) {
+    mode = nextMode
+    submitCalls = 0
+    const { app, store } = makeApp()
+    const sessionId = `s-${nextMode}`
+    await seedSession(store, sessionId)
+
+    const response = await post(app, '/api/ucloud/assignment/submit', submitBody(sessionId))
+    assert.equal(response.status, 503, nextMode)
+    const body = await response.json()
+    assert.equal(body.code, 'SUBMIT_RESULT_UNKNOWN', nextMode)
+    assert.match(body.msg, /核对记录/, nextMode)
+    assert.equal(submitCalls, 1, nextMode)
+    const intent = await store.get(keyOf('user-1', 'a1'))
+    assert.equal(intent.state, 'unknown', `${nextMode} 必须保留 unknown 意图，不能释放`)
+  }
+})
+
 test('P1-4：unknown 持久化到文件存储，重启后第二次 POST 被拒直到权威核对确认未提交', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'bupt-week-intent-'))
   const file = join(dir, '.sessions.local')

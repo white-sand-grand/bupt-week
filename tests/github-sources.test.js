@@ -95,6 +95,16 @@ test('GitHub 下载：按 SHA 取原始字节，中文文件名，保留跨域�
   assert.equal(calls.length, 2)
 })
 
+test('P0：HEAD GitHub 下载被拒绝，不触发上游请求', async (t) => {
+  const upstream = t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('HEAD 不应访问上游')
+  })
+  const app = createBackend()
+  const response = await app.request(`/api/sources/github/download?${QUERY}`, { method: 'HEAD' })
+  assert.equal(response.status, 405)
+  assert.equal(upstream.mock.callCount(), 0)
+})
+
 test('GitHub 下载：LFS 指针、目录、子模块和超大文件不伪装成下载成功', async (t) => {
   const app = createBackend()
   for (const data of [

@@ -29,7 +29,8 @@ for (const token of tokens) {
   } else {
     const session = await sessions.get(sessionKey)
     if (!session || session.token !== token) fail(`会话哨兵缺失：${token}`)
-    const record = await business.get(classKey)
+    // 只读校验：服务运行时绝不从独立进程写业务快照（避免与在线事务并发覆盖/损坏）。
+    const record = await business.transaction((store) => store.get(classKey), { readOnly: true })
     if (!record || record.token !== token) fail(`班级哨兵缺失：${token}`)
   }
 }

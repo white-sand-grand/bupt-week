@@ -127,6 +127,49 @@ test('对抗：并发失败突刺全额计数，不被读改写竞态免单', as
   )
 })
 
+test('P0：并发请求在途时先占用失败额度，突刺最多只有 maxFailures 个进入 handler', async () => {
+  const limiter = createLoginRateLimiter({ maxFailures: 5 })
+  let entered = 0
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const handler = limiter(async () => {
+    entered += 1
+    await gate
+    throw new ApiError(401, { stage: 'cas-login', msg: '密码错' })
+  })
+
+  const pending = Array.from({ length: 20 }, () => handler(ipContext()))
+  assert.equal(entered, 5, '同步占位后，同一窗口最多只能有 maxFailures 个请求进入密码校验')
+
+  const early = await Promise.allSettled(pending.slice(5))
+  for (const result of early) {
+    assert.equal(result.status, 'rejected')
+    assert.equal(result.reason.status, 429)
+  }
+
+  release()
+  const active = await Promise.allSettled(pending.slice(0, 5))
+  for (const result of active) {
+    assert.equal(result.status, 'rejected')
+    assert.equal(result.reason.status, 401)
+  }
+  await assert.rejects(() => handler(ipContext()), (error) => error.status === 429)
+})
+
+test('P0：成功与非密码失败释放占位，不消耗失败额度', async () => {
+  const limiter = createLoginRateLimiter({ maxFailures: 1 })
+  let calls = 0
+  const handler = limiter(async () => {
+    calls += 1
+    if (calls === 1) throw new ApiError(502, { stage: 'cas-connect', msg: '上游不可达' })
+    return 'ok'
+  })
+
+  await assert.rejects(() => handler(ipContext()), (error) => error.status === 502)
+  assert.equal(await handler(ipContext()), 'ok')
+  assert.equal(await handler(ipContext()), 'ok')
+})
+
 test('对抗：请求级限速按命中次数计数（不分成败），超限 429', async () => {
   const limiter = createRequestRateLimiter({ maxRequests: 3 })
   const handler = limiter(async () => 'ok')

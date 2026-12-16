@@ -41,6 +41,9 @@ export function createSourcesRoutes({ allowedOrigins = [] } = {}) {
   }))
 
   routes.get('/github/download', admitted(limitDownload, async (c) => {
+    if (c.req.method !== 'GET') {
+      throw new ApiError(405, '下载接口只支持 GET')
+    }
     const { response, filename } = await getGithubFile(c.req.query())
     // c.body 保留中间件设置的 CORS / 安全头；仅复制文件长度，不转发 Cookie 等上游头。
     c.header('Content-Type', 'application/octet-stream')

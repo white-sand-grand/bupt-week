@@ -37,13 +37,27 @@ https://<你的域名>/file/**   ← 课件/附件流式代理
   `PUBLIC_BACKEND_ORIGIN=https://<你的域名>`、`CORS_ORIGINS`、`FRONTEND_URL`、
   `DATA_DIR=/var/lib/bupt-week`；可选 `NODE_OPTIONS=--dns-result-order=ipv4first`
 - 前端构建：**不设 `VITE_BACKEND_URL`**（同源相对路径，CSP `connect-src 'self'`）
-- 更新：`sh scripts/deploy-server.sh`（需设置 `DEPLOY_HOST` 与可选的 `DATA_DIR` /
-  `REMOTE_DIR`；本地测试 + 构建 → 临时 tar 文件 + sha256 → 远端校验后解包 →
-  `npm ci --omit=dev` → 写入升级前哨兵会话/班级记录 → 切换发布目录 →
-  `systemctl restart` → 只认 `/api/ready` 精确 HTTP 200 且 JSON `success=true`
-  （302 不算成功）→ 写入并校验升级后哨兵）。`DATA_DIR` 位于发布目录内会直接拒绝；
-  首次安装无旧版本时回滚语义明确（保留 `.failed` 并停止服务，报告「无上一版本可回滚」）；
-  restart 非零或 readiness 失败立即回滚上一版本并校验哨兵记录仍在。
+- 发布布局：稳定入口 `/opt/bupt-week` 是指向 `/opt/bupt-week-releases/<release>` 的
+  符号链接；每次部署新建独立版本目录（含 `node_modules`、`server`、`dist`），
+  systemd 的 `ExecStart` 固定走 `/opt/bupt-week/server/entries/node.js`，nginx 的
+  `root` 固定指向 `/opt/bupt-week/dist`。旧版本目录不自动删除，失败版本保留供排查。
+  `DATA_DIR` 默认 `/var/lib/bupt-week`，属主为 systemd 服务账号（默认 `buptweek`）；
+  该账号必须对数据目录有读写权限，发布目录归 root 且不可被服务账号写。
+- 更新：`DEPLOY_HOST=root@<你的服务器> bash scripts/deploy-server.sh`（也可设置
+  `REMOTE_DIR` 默认 `/opt/bupt-week`、`RELEASES_DIR` 默认 `/opt/bupt-week-releases`、
+  `DATA_DIR` 默认 `/var/lib/bupt-week`、`SERVICE_NAME` 默认 `bupt-week`、
+  `SERVICE_USER` 默认 `buptweek`、`NODE_BIN_DIR` 留空则自动探测版本化 Node 路径、
+  `RELEASE_NAME` 默认 `<git短哈希>-<时间戳>`）。流程：本地 `npm test` + 构建 →
+  临时 tar 文件 + sha256 → 远端暂存到独立发布目录并 `npm ci --omit=dev` →
+  以服务账号预检并确认数据目录可写 → 停服 → 在停服窗口内以服务账号写入升级前、
+  升级后哨兵 → 原子替换稳定符号链接 → `systemctl start` → 只认 `/api/ready` 精确
+  HTTP 200 且 JSON `success=true`（302 不算成功）→ 只读校验两个哨兵。
+  `DATA_DIR` 位于稳定入口或发布目录内会直接拒绝；稳定入口存在但不是符号链接时拒绝覆盖
+  （先迁移）；首次安装无旧版本时失败会移除新链接、停止服务并报告「无上一版本可回滚」；
+  start/readiness/哨兵失败立即把符号链接切回上一版本、重启旧版本并以服务账号校验哨兵。
+  哨兵写入只发生在停服窗口内；服务运行时只做只读校验，避免独立哨兵进程与在线事务
+  并发改写同一份业务快照。哨兵以服务账号写入，避免 root 产物落到数据目录后服务账号只读不了。脚本未在非 root
+  SSH 或缺失 `runuser` 的服务器上做隐式降级，会直接报错。
 - 示例 systemd 片段（数据目录独立于发布目录）：
   ```
   [Service]
@@ -424,17 +438,22 @@ Node / Workers 共用 `server/log-redact.js`，日志是单行 JSON，字段严�
 
 ### 登录限速
 
-三个登录接口（`/api/auth/login`、`/api/ucloud/login`、`/api/jwgl/login`）内置了
-进程内限速：同一来源 IP 10 分钟内密码错 10 次后返回 429（只统计明确密码失败阶段，
-未登录/错 sessionId/来源拒绝不占额度；429 带 `Retry-After`）。它挡的是单一来源的
-低成本爆破；分布式攻击、以及 Workers 多 isolate 各自计数的问题，应用层挡不住。
+三个登录接口（`/api/auth/login`、`/api/ucloud/login`、`/api/jwgl/login`）及补填教务
+密码接口内置进程内限速：同一来源 IP 10 分钟内密码错 10 次后返回 429（只统计明确
+密码失败阶段；并发请求在进入 handler 前先占失败额度，无法用突刺绕过；429 带
+`Retry-After`）。登录类 POST 要求 `application/json` 并在进入限速前校验来源白名单。
+它挡的是单一来源的低成本爆破；分布式攻击、以及 Workers 多 isolate 各自计数的问题，
+应用层挡不住。
 
-另外五个匿名入口每次命中都会写一条 KV、打第三方或流式转发大文件，应用层已按
-同 IP 每分钟限次：`/api/auth/wecom/start`（10 分钟 30 次，企微回流 state 暂存）、
-`/api/sources/github` 与 `/api/sources/github/contents`（60 次/分钟，GitHub 匿名
-配额 60 次/小时按本站出口 IP 全站共享）、`/api/sources/github/download`
-（20 次/分钟，单文件可达 100 MB）、`/api/byrdocs/search`（30 次/分钟）。
-这些路径还带来源准入：请求只要带 Origin/Referer 就必须命中前端白名单，挡住把
+另外的匿名入口每次命中都会写一条 KV、打第三方或流式转发大文件，应用层已按同 IP
+限次：`/api/auth/wecom/start`（10 分钟 30 次、单实例每日 300 次，企微回流 state
+暂存）、`/api/auth/wecom/callback`（10 分钟 60 次，且必须有 start 写入的服务端一次性
+上下文才继续换票）、`/api/sources/github` 与 `/api/sources/github/contents`
+（60 次/分钟，GitHub 匿名配额 60 次/小时按本站出口 IP 全站共享）、
+`/api/sources/github/download`（20 次/分钟，单文件可达 100 MB）、
+`/api/byrdocs/search`（30 次/分钟）。
+除企微 callback（回流 Referer 是学校域名，改用一次性上下文绑定）外，这些匿名入口
+与登录接口都带来源准入：请求只要带 Origin/Referer 就必须命中前端白名单，挡住把
 接口当免费外链挂到别的站点；非浏览器直连不受准入约束，靠限速与 WAF 兜底。
 
 GitHub 资料源另在 `server/services/github.js` 统一执行按后端实例共享的 **50 次/小时**

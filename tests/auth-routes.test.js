@@ -497,3 +497,73 @@ test('对抗：wecom/start 匿名入口有请求级限速（KV 写配额不能�
   }
   assert.equal(lastStatus, 429, '第 31 次（超出 30/10min）应被限速')
 })
+
+test('P0：登录与企微 start 先校验来源白名单，跨站请求不计数也不打上游', async (t) => {
+  const base = 'https://backend.example'
+  const frontend = 'https://frontend.example'
+  const app = createBackend({
+    getSessionStore: () => new MemorySessionStore(),
+    allowedOrigins: [frontend],
+    publicBackendOrigin: base,
+  })
+  let upstreamCalls = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    upstreamCalls += 1
+    return json({}, 401)
+  })
+
+  for (let i = 0; i < 12; i += 1) {
+    const response = await app.request(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain', Origin: 'https://evil.example' },
+      body: JSON.stringify({ username: 'u', password: 'bad' }),
+    })
+    assert.equal(response.status, 403, '跨站简单 POST 不能进入登录 handler')
+  }
+  assert.equal(upstreamCalls, 0, '被来源准入拒绝的请求不能消耗上游/限速额度')
+
+  // 白名单来源但不是 JSON：拒绝且不消耗密码失败额度
+  const badType = await app.request(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain', Origin: frontend },
+    body: JSON.stringify({ username: 'u', password: 'bad' }),
+  })
+  assert.equal(badType.status, 415)
+  assert.equal(upstreamCalls, 0)
+
+  const startEvil = await app.request(`${base}/api/auth/wecom/start`, {
+    headers: { Referer: 'https://evil.example/page' },
+  })
+  assert.equal(startEvil.status, 403)
+  assert.equal(upstreamCalls, 0, '跨站嵌入 wecom/start 不得打上游或写一次上下文')
+
+  const startAllowed = await app.request(`${base}/api/auth/wecom/start`, {
+    headers: { Referer: `${frontend}/index.html` },
+  })
+  assert.equal(startAllowed.status, 502, '允许来源继续走 CAS（此处 mock 返回 401 JSON 无 Location）')
+  assert.equal(upstreamCalls, 1)
+
+  // 同源自托管即使 CORS_ORIGINS 留空，也放行本站 Origin/Referer。
+  const sameOrigin = createBackend({
+    getSessionStore: () => new MemorySessionStore(),
+    publicBackendOrigin: base,
+    allowedOrigins: [],
+  })
+  const sameOriginLogin = await sameOrigin.request(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: base },
+    body: JSON.stringify({ username: 'u', password: 'bad' }),
+  })
+  assert.equal(sameOriginLogin.status, 502, '同源请求应通过准入并继续走 CAS，而不是 403')
+})
+
+test('P0：wecom/callback 也按 IP 限速（第 61 次 429）', async () => {
+  const { app } = makeApp()
+  let lastStatus = 0
+  for (let i = 0; i < 61; i += 1) {
+    const response = await app.request('/api/auth/wecom/callback')
+    lastStatus = response.status
+    await response.text()
+  }
+  assert.equal(lastStatus, 429)
+})

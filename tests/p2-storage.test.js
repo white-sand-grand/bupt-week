@@ -115,6 +115,32 @@ test('P2-1：文件业务事务纯读 0 次写；过期清理/legacy 迁移/墓�
   }
 })
 
+test('P0：只读事务不触发过期清理/迁移/墓碑写入，不留下 .tmp 临时文件', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'bupt-p0-business-ro-'))
+  let now = 1_000_000_000_000
+  const legacy = new FileSessionStore(join(directory, '.sessions.local'), { now: () => now })
+  const file = join(directory, '.business.local')
+  try {
+    const store = new FileBusinessStore(file, legacy, { now: () => now })
+    await store.set('agent:key:expired', { expiresAt: now + 10 })
+    await store.set('class:deploy-sentinel-token', { id: 'sentinel', token: 'token', expiresAt: now + YEAR })
+    const snapshotPath = store.files.recordPath('business')
+    const before = await readFile(snapshotPath, 'utf8')
+
+    now += 20 // agent:key:expired 已过期；普通事务会清理并写盘
+    const record = await store.transaction((tx) => tx.get('class:deploy-sentinel-token'), { readOnly: true })
+    assert.equal(record.token, 'token')
+    assert.equal(await readFile(snapshotPath, 'utf8'), before, '只读校验不得改写共享业务快照')
+    await assert.rejects(
+      store.transaction((tx) => tx.set('class:new', { id: 'new', expiresAt: now + YEAR }), { readOnly: true }),
+      /只读事务/,
+    )
+    assert.equal((await readdir(join(directory, '.business.local.d'))).some((name) => name.endsWith('.tmp')), false)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test('P2-2：MemorySessionStore 容量精确上限、LRU 保护活跃项、过期 prune', async () => {
   let now = 1_000_000
   const store = new MemorySessionStore({ maxEntries: 3, now: () => now })

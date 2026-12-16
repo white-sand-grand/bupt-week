@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, open, readFile, readdir, rename, unlink } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { isLive } from './is-live.js'
 import { businessRecords } from './business-records.js'
@@ -38,9 +38,16 @@ export class FileSessionStore {
   }
 
   async write(file, data) {
-    const temporary = `${file}.tmp`
+    // 唯一临时名 + wx 独占创建：避免跨进程共用同一 .tmp 造成内容交错或误删。
+    const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
     try {
-      await writeFile(temporary, data, { mode: 0o600 })
+      const handle = await open(temporary, 'wx', 0o600)
+      try {
+        await handle.writeFile(data)
+        await handle.sync()
+      } finally {
+        await handle.close()
+      }
       await rename(temporary, file)
     } finally {
       await unlink(temporary).catch(() => {})
@@ -307,7 +314,7 @@ export class FileBusinessStore {
     }
   }
 
-  transaction(operation) {
+  transaction(operation, { readOnly = false } = {}) {
     return this.files.run('business', async (file) => {
       let entries = []
       try {
@@ -316,10 +323,10 @@ export class FileBusinessStore {
         if (error.code !== 'ENOENT') throw error
       }
       const records = new Map(entries)
-      const view = businessRecords(records, (key) => this.legacy.get(key), { now: this.now })
+      const view = businessRecords(records, (key) => this.legacy.get(key), { now: this.now, readOnly })
       const result = await operation(view)
       // 只有确实发生修改（set/delete、过期清理、legacy 迁移、墓碑）才写盘。
-      if (view.dirty) await this.files.write(file, JSON.stringify([...records]))
+      if (!readOnly && view.dirty) await this.files.write(file, JSON.stringify([...records]))
       return result
     })
   }

@@ -59,6 +59,10 @@ export class BucketMap {
     this.map.set(key, bucket)
   }
 
+  remove(key, bucket) {
+    if (this.map.get(key) === bucket) this.map.delete(key)
+  }
+
   add(key, bucket, now) {
     this.prune(now)
     while (this.map.size >= this.maxBuckets) {
@@ -108,6 +112,8 @@ export function requestSourceIp(c) {
  *
  * 只数明确密码失败阶段的 401（见 `PASSWORD_FAILURE_STAGES`）：成功登录、参数缺失、
  * 未登录/会话过期、上游故障等不占额度，正常用户输错几次不会被锁。
+ * 并发请求进入 handler 前先占用 in-flight 额度，失败在 finally 结算；同一窗口
+ * 最多只有 `maxFailures` 个请求能真正执行密码校验，突刺无法放大尝试次数。
  *
  * 注意必须是**包装 handler** 而不是中间件：Hono 注册了 onError 之后，
  * handler 抛出的异常由 compose 直接送进 onError，不会回流过前置中间件，
@@ -128,8 +134,13 @@ export function createLoginRateLimiter({
     const now = Date.now()
     failures.prune(now)
 
-    const bucket = failures.get(key, now)
-    if (bucket && bucket.count >= maxFailures) {
+    let bucket = failures.get(key, now)
+    if (!bucket) {
+      bucket = { count: 0, inflight: 0, expiresAt: now + windowMs }
+      failures.add(key, bucket, now)
+    }
+    if (bucket.count + bucket.inflight >= maxFailures) {
+      if (bucket.count === 0 && bucket.inflight === 0) failures.remove(key, bucket)
       throw new ApiError(429, {
         stage: 'rate-limit',
         msg: '登录尝试太多，请稍后再试',
@@ -137,22 +148,40 @@ export function createLoginRateLimiter({
       })
     }
 
+    // 先同步占位、await 后再结算：并发请求看到的额度包含在途尝试，
+    // 不会在第一个失败落账前全部穿过闸门。
+    bucket.inflight += 1
+    failures.touch(key, bucket)
+
+    let passwordFailure = false
     try {
       return await handler(c)
     } catch (error) {
       if (error instanceof ApiError && error.status === 401 && failureStages.has(error.stage)) {
-        // 计数必须在 catch 里重读重判：进门的桶引用是 await 之前捕获的，
-        // 并发失败各自拿旧引用回写会互相覆盖——突刺全免单、计数还被重置
-        const nowAfter = Date.now()
-        const current = failures.get(key, nowAfter)
-        if (current) {
-          current.count += 1
-          failures.touch(key, current)
-        } else {
-          failures.add(key, { count: 1, expiresAt: nowAfter + windowMs }, nowAfter)
-        }
+        passwordFailure = true
       }
       throw error
+    } finally {
+      const nowAfter = Date.now()
+      const current = failures.get(key, nowAfter)
+      if (current === bucket) {
+        bucket.inflight = Math.max(0, bucket.inflight - 1)
+        if (passwordFailure) {
+          bucket.count += 1
+          failures.touch(key, bucket)
+        } else if (bucket.count === 0 && bucket.inflight === 0) {
+          failures.remove(key, bucket)
+        }
+      } else if (passwordFailure) {
+        // 请求在途期间原桶已过期/被淘汰：把这次真实密码失败记到当前或新桶。
+        let target = current
+        if (!target) {
+          target = { count: 0, inflight: 0, expiresAt: nowAfter + windowMs }
+          failures.add(key, target, nowAfter)
+        }
+        target.count += 1
+        failures.touch(key, target)
+      }
     }
   }
 }

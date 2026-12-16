@@ -159,13 +159,13 @@ export class MemorySessionStore {
     return true
   }
 
-  transaction(operation) {
+  transaction(operation, { readOnly = false } = {}) {
     return this.run(async () => {
       const snapshot = structuredClone(this.map)
-      const view = businessRecords(snapshot, undefined, { now: this.now })
+      const view = businessRecords(snapshot, undefined, { now: this.now, readOnly })
       const result = await operation(view)
       // 只在整个业务操作成功且确实修改后提交；失败不会留下半份成员或幂等结果。
-      if (view.dirty) {
+      if (!readOnly && view.dirty) {
         this.map = new Map([...snapshot].filter(([, value]) => value !== null))
         this.enforceCapacity()
       }

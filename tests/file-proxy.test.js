@@ -165,4 +165,41 @@ test('/file 代理：上游不可达时返回 502 且带可读信息', async (t)
 test('/file 代理：只接受 GET', async () => {
   const response = await app.request('/file/x.pdf', { method: 'POST', body: 'x' })
   assert.equal(response.status, 404)
+  assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff')
+  assert.equal(response.headers.get('Cache-Control'), 'no-store')
+})
+
+test('P0：危险/未知类型强制 attachment，并补齐 nosniff / no-referrer', async (t) => {
+  mockUpstream(t, async () => new Response('<script>alert(1)</script>', {
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Content-Disposition': 'inline' },
+  }))
+
+  const response = await app.request('/file/evil.html')
+
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff')
+  assert.equal(response.headers.get('Referrer-Policy'), 'no-referrer')
+  assert.equal(response.headers.get('Cache-Control'), 'private, no-store')
+  assert.match(response.headers.get('Content-Disposition') || '', /^attachment\b/)
+})
+
+test('P0：HEAD /file 返回 405，不请求上游也不占用并发槽', async (t) => {
+  let fetches = 0
+  mockUpstream(t, async () => {
+    fetches += 1
+    return new Response('ok', { headers: { 'Content-Type': 'application/pdf' } })
+  })
+  const limited = createBackend({ allowedOrigins: [], fileLimits: { maxConcurrent: 1, maxRequests: 10 } })
+
+  const head = await limited.request('/file/x.pdf', { method: 'HEAD' })
+  assert.equal(head.status, 405)
+  assert.equal(fetches, 0, 'HEAD 不应触发上游请求')
+
+  const get = await limited.request('/file/x.pdf')
+  assert.equal(get.status, 200)
+  assert.equal(await get.text(), 'ok')
+  assert.equal(fetches, 1)
+  const again = await limited.request('/file/y.pdf')
+  assert.equal(again.status, 200)
+  await again.text()
 })

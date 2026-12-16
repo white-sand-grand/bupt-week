@@ -1,5 +1,7 @@
 import { Hono } from 'hono'
 import { ApiError, readJson, withDeadline } from '../http.js'
+import { isAdmitted } from '../admission.js'
+import { fetchWithTimeout } from '../upstream.js'
 import { CAS_CLIENTS, casAuthenticate, casClientRedirect, mergeCookies } from '../services/cas.js'
 import { getUserInfo, loginUcloudWithTicket } from '../services/ucloud.js'
 import { createUcloudSessionManager } from '../services/ucloud-session.js'
@@ -22,6 +24,10 @@ const FRONTEND_COOKIE = 'bupt-week-frontend'
 // 一次性绑定：证明这次回流确实由我们发起、且发生在同一个浏览器里。
 const WECOM_STATE_COOKIE = 'bupt-week-wecom-state'
 const JWGL_SERVICE = 'https://jwgl.bupt.edu.cn/'
+
+// 匿名企微 start 每次都会写一条一次性上下文；给单实例设日上限，避免耗尽
+// Workers KV 免费写配额并把所有登录一起拖垮（密码登录不受影响）。
+const WECOM_DAILY_LIMIT = 300
 
 function newSessionId() {
   return crypto.randomUUID()
@@ -117,10 +123,59 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
   const ucloudSessionManager = ucloudSessions || createUcloudSessionManager({ getSessionStore })
   const limitLogin = createLoginRateLimiter()
   const limitWecomStart = createRequestRateLimiter({ maxRequests: 30 })
+  const limitWecomCallback = createRequestRateLimiter({ maxRequests: 60, windowMs: 10 * 60_000 })
+
+  let wecomDay = ''
+  let wecomDailyCount = 0
+
+  function requireAdmitted(c) {
+    // 同源自托管时前端与后端 origin 相同，即使 CORS_ORIGINS 留空也应放行本站请求。
+    const ownOrigin = c.get('backendOrigin')
+    const admittedOrigins = ownOrigin && !allowedOrigins.includes(ownOrigin)
+      ? [...allowedOrigins, ownOrigin]
+      : allowedOrigins
+    if (!isAdmitted(c.req.raw, admittedOrigins, c.get('localDevelopment'))) {
+      throw new ApiError(403, '来源不在白名单内，拒绝该请求')
+    }
+  }
+
+  function requireJson(c) {
+    const type = (c.req.header('Content-Type') || '').trim()
+    if (!/^application\/json(?:\s*;|$)/i.test(type)) {
+      throw new ApiError(415, { stage: 'content-type', msg: '请求体必须是 JSON（application/json）' })
+    }
+  }
+
+  function admittedLogin(handler) {
+    const limited = limitLogin(handler)
+    return (c) => {
+      requireAdmitted(c)
+      return limited(c)
+    }
+  }
+
+  function consumeWecomBudget() {
+    const now = new Date()
+    const day = now.toISOString().slice(0, 10)
+    if (day !== wecomDay) {
+      wecomDay = day
+      wecomDailyCount = 0
+    }
+    if (wecomDailyCount >= WECOM_DAILY_LIMIT) {
+      const nextDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1)
+      throw new ApiError(429, {
+        stage: 'rate-limit',
+        msg: '企业微信识别今日次数已达上限，请使用学号密码登录',
+        retryAfter: Math.max(1, Math.ceil((nextDay - now.getTime()) / 1000)),
+      })
+    }
+    wecomDailyCount += 1
+  }
 
   // ── 统一登录 ──────────────────────────────────────────────────────────────
 
-  routes.post('/auth/login', limitLogin(async (c) => {
+  routes.post('/auth/login', admittedLogin(async (c) => {
+    requireJson(c)
     const { username, password } = await readJson(c.req.raw)
     const { ucloud, jwgl, jwglVia, jwglMessage, jwglPasswordNeeded } = await loginBothSystems({ username, password })
     if (jwglVia !== 'weixin') markDegraded(c, `jwgl-${jwglVia}`, 'auth-login')
@@ -182,7 +237,8 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
 
   // ── 云邮（保留单系统入口，便于单独调试） ─────────────────────────────────
 
-  routes.post('/ucloud/login', limitLogin(async (c) => {
+  routes.post('/ucloud/login', admittedLogin(async (c) => {
+    requireJson(c)
     const { username, password } = await readJson(c.req.raw)
     const { ticket } = await casAuthenticate({ username, password, service: UCLOUD_SERVICE })
     const result = await loginUcloudWithTicket(ticket, { username })
@@ -262,7 +318,8 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
 
   // ── 教务处 ───────────────────────────────────────────────────────────────
 
-  routes.post('/jwgl/login', limitLogin(async (c) => {
+  routes.post('/jwgl/login', admittedLogin(async (c) => {
+    requireJson(c)
     const { username, password } = await readJson(c.req.raw)
     const result = await loginJwgl({ username, password })
 
@@ -336,7 +393,8 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
    * 用云邮会话鉴权（能拿出有效云邮会话就是本人），拿会话里的学号 + 用户补填
    * 的密码登移动教务。密码只在这一次请求里用，不落任何存储。
    */
-  routes.post('/auth/jwglweixin/password', limitLogin(async (c) => {
+  routes.post('/auth/jwglweixin/password', admittedLogin(async (c) => {
+    requireJson(c)
     const { sessionId, password } = await readJson(c.req.raw)
     const store = getSessionStore()
     const session = await store.get(sessionId)
@@ -387,7 +445,8 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
   // 匿名入口但每次命中都写一条 KV + 打一次上游 CAS：按来源限请求次数。
   // 没有这道闸，约 1 rps 跑 17 分钟就能把 KV 每日免费写配额（1000 次）耗尽，
   // 之后所有用户的登录（store.set 同步抛错）一起 500。
-  routes.get('/auth/wecom/start', limitWecomStart(async (c) => {
+  const limitedWecomStart = limitWecomStart(async (c) => {
+    consumeWecomBudget()
     const { redirectUrl, state, cookies: casCookies } = await casClientRedirect({
       clientName: CAS_CLIENTS.wecom,
       service: UCLOUD_SERVICE,
@@ -434,7 +493,11 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
       }
     }
     return response
-  }))
+  })
+  routes.get('/auth/wecom/start', (c) => {
+    requireAdmitted(c)
+    return limitedWecomStart(c)
+  })
 
   /**
    * 第二步：接收 app.bupt 回流的 code + CAS state。
@@ -444,7 +507,9 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
    *
    * 成功后 302 回前端，把 sessionId 放在 fragment 里（不进 Referer）。
    */
-  routes.get('/auth/wecom/callback', async (c) => {
+  // 回调来自 app.bupt 跳转，Referer 不是前端白名单，因此不套 isAdmitted；
+  // 用 state cookie + 服务端一次性上下文 + 按 IP 限速约束。
+  routes.get('/auth/wecom/callback', limitWecomCallback(async (c) => {
     const code = c.req.query('code') || ''
     const state = c.req.query('state') || ''
 
@@ -463,31 +528,43 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
       return redirectToFrontend(c, frontendUrl, '#/login?error=wecom-state', [expireStateCookie()])
     }
 
-    // 取回 start 时暂存的 CAS 会话（与这个 state 绑定的那个），用它换票据；
-    // 一次性使用，无论后面成败都删掉。取不到（过期/存储丢失）就空着试——
-    // 行为退回修复前，报错文案会指明这一步。
+    // 取回 start 时暂存的 CAS 会话（与这个 state 绑定的那个），用它换票据。
+    // 没有上下文说明不是本实例发起的 start（或已过期/已用过），不得继续打 CAS；
+    // 这样裸请求即使伪造匹配的 state cookie 也不能无限放大上游请求。
     const store = getSessionStore()
     const ctxKey = `wecomctx:${state}`
-    let casCookies = ''
+    let ctx = null
     try {
-      const ctx = await store.get(ctxKey)
-      if (ctx && typeof ctx.cookies === 'string') casCookies = ctx.cookies
+      ctx = await store.get(ctxKey)
     } catch {
-      // 存储异常按没有上下文处理
+      // 存储异常按缺少上下文处理
+    }
+    if (!ctx) {
+      logRequest(c, 'warn', 'wecom_callback', {
+        status: 302, stage: 'wecom-callback', reason: 'ctx-missing',
+      })
+      return redirectToFrontend(c, frontendUrl, '#/login?error=wecom-state', [expireStateCookie()])
     }
     await store.delete(ctxKey).catch(() => {})
+    const casCookies = typeof ctx.cookies === 'string' ? ctx.cookies : ''
 
     const loginUrl = `https://auth.bupt.edu.cn/authserver/login?client_name=${CAS_CLIENTS.wecom}`
       + `&code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`
 
     let response
     try {
-      response = await reuseCookies(fetch, casCookies)(loginUrl, withUserAgent({ redirect: 'manual' }))
+      ({ response } = await fetchWithTimeout(
+        reuseCookies(fetch, casCookies),
+        loginUrl,
+        withUserAgent({ redirect: 'manual' }),
+        { timeoutMs: 25_000, read: 'none' },
+      ))
     } catch {
       return redirectToFrontend(c, frontendUrl, '#/login?error=wecom-connect', [expireStateCookie()])
     }
 
     const location = response.headers.get('location') || ''
+    await response.body?.cancel().catch(() => {})
     let ticket = ''
     if (location) {
       try {
@@ -515,7 +592,7 @@ export function createAuthRoutes({ getSessionStore, frontendUrl = '', allowedOri
       `#/login?wecom=ok&sessionId=${encodeURIComponent(sessionId)}`,
       [expireStateCookie()],
     )
-  })
+  }))
 
   return routes
 }

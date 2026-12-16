@@ -3,6 +3,8 @@
 // 任何一项失败即非零退出，CI 上挡住合并。
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { createBackend } from '../../server/app.js'
 import { MemorySessionStore } from '../../server/storage/memory.js'
 
@@ -68,19 +70,42 @@ function auditGate() {
 // ── 2. 密钥/凭证扫描 ─────────────────────────────────────────────────────────
 // 只扫高信号模式：宁可漏报不可误报成灾——误报会让门禁被人绕过。
 
-const SECRET_PATTERNS = [
-  { name: '私钥块', pattern: /-----BEGIN (RSA|EC|OPENSSH|PGP|DSA) PRIVATE KEY-----/ },
+export const SECRET_PATTERNS = [
+  { name: '私钥块', pattern: /-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY(?: BLOCK)?-----/ },
   { name: 'GitHub 令牌', pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}/ },
   { name: 'AWS 访问键', pattern: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: 'JWT 字面量', pattern: /\beyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\./ },
-  { name: 'Cloudflare API 令牌', pattern: /\b[A-Za-z0-9_-]{40}\b(?=.*cloudflare)/i },
+  {
+    name: 'Cloudflare API 令牌',
+    pattern: /(?:cloudflare[^\n]{0,80}?(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{40}(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{40}(?![A-Za-z0-9_-])[^\n]{0,80}?cloudflare)/i,
+  },
 ]
 
-// 硬编码学号（10 位、20 开头）：出现在 src/server/scripts 里就是往代码里塞真实账号
-const STUDENT_ID = /^\D(20\d{8})\D/
+export function findSecretMatches(content) {
+  const hits = []
+  if (typeof content !== 'string') return hits
+  for (const { name, pattern } of SECRET_PATTERNS) {
+    const match = content.match(pattern)
+    if (match) hits.push({ name, match: match[0] })
+  }
+  return hits
+}
 
-function isTextFile(path) {
-  return /\.(js|mjs|cjs|vue|json|yml|yaml|toml|md|html|css|env)$/i.test(path) || path.endsWith('Dockerfile')
+// 硬编码学号（10 位、20 开头）：出现在 src/server/scripts 里就是往代码里塞真实账号。
+// 用数字边界扫描全文，不能锚定文件开头；已知示例值（门禁/截图脚本）显式放行。
+const STUDENT_ID_PATTERN = /(?<!\d)(20\d{8})(?!\d)/
+export const ALLOWED_EXAMPLE_STUDENT_IDS = new Set(['2021001234'])
+
+export function findStudentIds(content) {
+  const ids = new Set()
+  for (const match of String(content).matchAll(new RegExp(STUDENT_ID_PATTERN, 'g'))) {
+    if (!ALLOWED_EXAMPLE_STUDENT_IDS.has(match[1])) ids.add(match[1])
+  }
+  return [...ids]
+}
+
+function scannablePath(path) {
+  return !path.startsWith('dist/') && path !== 'package-lock.json'
 }
 
 function secretsGate() {
@@ -92,39 +117,39 @@ function secretsGate() {
     execFileSync(gitBin, ['ls-files'], { encoding: 'utf8' }),
     execFileSync(gitBin, ['ls-files', '--others', '--exclude-standard'], { encoding: 'utf8' }),
   ].join('\n')
-  const tracked = listed
+  const candidates = listed
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean)
-    // 测试与文档里的示例值（2021001234 / fake token）是合法的；产物不扫
-    .filter((path) => isTextFile(path) && !path.startsWith('tests/') && !path.startsWith('docs/')
-      && !path.startsWith('dist/') && !path.endsWith('package-lock.json'))
+    .filter(scannablePath)
 
   let hits = 0
-  for (const path of tracked) {
-    let content
+  let scanned = 0
+  for (const path of candidates) {
+    let buffer
     try {
-      content = readFileSync(path, 'utf8')
+      buffer = readFileSync(path)
     } catch {
       continue
     }
-    for (const { name, pattern } of SECRET_PATTERNS) {
-      const match = content.match(pattern)
-      if (match) {
-        hits += 1
-        fail(`发现${name}`, `${path}: …${String(match[0]).slice(0, 24)}…`)
-      }
+    // 按内容而不是扩展名判断文本：.sh/.pem/.service/无扩展名密钥都可被扫描。
+    if (buffer.includes(0)) continue
+    scanned += 1
+    const content = buffer.toString('utf8')
+
+    for (const { name, match } of findSecretMatches(content)) {
+      hits += 1
+      fail(`发现${name}`, `${path}: …${String(match).slice(0, 24)}…`)
     }
-    // 学号只扫源码与配置目录（tests/docs 上面已排除）
+    // 学号只扫源码与配置目录；测试与文档里的示例值不在此列。
     if (/^(src|server|scripts)\//.test(path)) {
-      const match = content.match(STUDENT_ID)
-      if (match) {
+      for (const id of findStudentIds(content)) {
         hits += 1
-        fail('源码里硬编码了疑似学号', `${path}: ${match[1]}（测试数据只允许出现在 tests/）`)
+        fail('源码里硬编码了疑似学号', `${path}: ${id}（测试数据只允许出现在 tests/）`)
       }
     }
   }
-  if (hits === 0) ok(`扫描 ${tracked.length} 个文件，未发现泄漏模式`)
+  if (hits === 0) ok(`扫描 ${scanned} 个文本文件，未发现泄漏模式`)
 }
 
 // ── 3. 响应头探活（起真实应用） ──────────────────────────────────────────────
@@ -157,9 +182,12 @@ async function headersGate() {
 
 // ── 汇总 ────────────────────────────────────────────────────────────────────
 
-auditGate()
-secretsGate()
-await headersGate()
+const isMain = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url
+if (isMain) {
+  auditGate()
+  secretsGate()
+  await headersGate()
 
-console.log(`\n安全门禁：${failures.length === 0 ? '通过' : `${failures.length} 项失败`}${warnings.length ? `，${warnings.length} 项警告` : ''}`)
-process.exit(failures.length === 0 ? 0 : 1)
+  console.log(`\n安全门禁：${failures.length === 0 ? '通过' : `${failures.length} 项失败`}${warnings.length ? `，${warnings.length} 项警告` : ''}`)
+  process.exit(failures.length === 0 ? 0 : 1)
+}

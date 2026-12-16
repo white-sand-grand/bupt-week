@@ -17,6 +17,9 @@ const FORWARD_REQUEST_HEADERS = [
   'range', 'if-range', 'if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since',
 ]
 
+// 同源部署下这些类型若以 inline 返回，浏览器会当作本站页面/脚本执行。
+const ACTIVE_INLINE_TYPE = /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/xml|application\/xml|text\/javascript|application\/javascript|application\/ecmascript|text\/css)$/i
+
 export function normalizeProxyResponse(response, extraHeaders = {}, body = response.body) {
   const headers = new Headers(extraHeaders)
   for (const name of ['content-type', 'content-disposition', 'content-range', 'accept-ranges',
@@ -24,8 +27,16 @@ export function normalizeProxyResponse(response, extraHeaders = {}, body = respo
     if (response.headers.has(name)) headers.set(name, response.headers.get(name))
   }
   if (response.headers.has('content-encoding')) headers.delete('content-length')
-  headers.set('Cache-Control', 'private, no-store')
+
+  const mime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
   const responseBody = response.status === 204 || response.status === 304 ? null : body
+  if (responseBody !== null && (!mime || ACTIVE_INLINE_TYPE.test(mime))) {
+    // 危险或未知类型一律强制下载，覆盖上游的 inline；304/204 不带 body，不改语义。
+    headers.set('Content-Disposition', 'attachment')
+  }
+  headers.set('X-Content-Type-Options', 'nosniff')
+  headers.set('Referrer-Policy', 'no-referrer')
+  headers.set('Cache-Control', 'private, no-store')
   return new Response(responseBody, {
     status: response.status,
     statusText: response.statusText,
@@ -220,6 +231,11 @@ export function mountProxyRoutes(app, { allowedOrigins = [], fileLimits = {} } =
 
   const limited = rateLimit(handler)
   const routeHandler = (c) => {
+    // Hono 会把 HEAD 映射到 GET 路由并丢弃响应体；若不在这里拦截，
+    // 上游 GET 仍会发出并占用并发槽（直到空闲超时），可能被用来持续锁死下载。
+    if (c.req.method !== 'GET') {
+      throw new ApiError(405, { stage: 'file-proxy', msg: '文件代理只支持 GET' })
+    }
     if (!isAdmitted(c.req.raw, allowedOrigins, c.get('localDevelopment'))) {
       throw new ApiError(403, '来源不在白名单内，拒绝代理该请求')
     }

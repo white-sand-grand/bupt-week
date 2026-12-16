@@ -8,15 +8,17 @@ export const isLegacyBusinessKey = (key) => /^(?:class:|code:|user:.*:classes$)/
  * 视图带 dirty 标记：只有 set/delete、过期清理、legacy 迁移或墓碑写入才置位，
  * 文件事务据此决定是否重写快照（纯读 0 次写盘）。可注入 now 时钟便于测试。
  */
-export function businessRecords(records, loadLegacy = async () => undefined, { now = () => Date.now() } = {}) {
+export function businessRecords(records, loadLegacy = async () => undefined, { now = () => Date.now(), readOnly = false } = {}) {
   const currentTime = () => now()
   const live = (value) => isLive(value, currentTime())
   let dirty = false
 
-  for (const [key, value] of records) {
-    if (!isLegacyBusinessKey(key) && !live(value)) {
-      records.delete(key)
-      dirty = true
+  if (!readOnly) {
+    for (const [key, value] of records) {
+      if (!isLegacyBusinessKey(key) && !live(value)) {
+        records.delete(key)
+        dirty = true
+      }
     }
   }
 
@@ -25,7 +27,7 @@ export function businessRecords(records, loadLegacy = async () => undefined, { n
       return dirty
     },
     async get(key) {
-      if (!records.has(key) && isLegacyBusinessKey(key)) {
+      if (!records.has(key) && !readOnly && isLegacyBusinessKey(key)) {
         const legacy = await loadLegacy(key)
         if (legacy) {
           records.set(key, legacy)
@@ -34,7 +36,7 @@ export function businessRecords(records, loadLegacy = async () => undefined, { n
       }
       const value = records.get(key)
       if (live(value)) return structuredClone(value)
-      if (value) {
+      if (value && !readOnly) {
         if (isLegacyBusinessKey(key)) {
           if (value !== null) {
             records.set(key, null)
@@ -48,10 +50,12 @@ export function businessRecords(records, loadLegacy = async () => undefined, { n
       return undefined
     },
     async set(key, value) {
+      if (readOnly) throw new Error('只读事务不能写入')
       records.set(key, structuredClone(value))
       dirty = true
     },
     async delete(key) {
+      if (readOnly) throw new Error('只读事务不能删除')
       if (isLegacyBusinessKey(key)) {
         if (records.get(key) !== null) {
           records.set(key, null)

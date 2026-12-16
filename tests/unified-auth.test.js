@@ -478,6 +478,7 @@ test('GET /api/auth/wecom/start：未信任代理时忽略客户端 X-Forwarded-
 
 test('GET /api/auth/wecom/callback：拿到 ticket 后登录并跳回前端', async (t) => {
   const { app, store } = makeApp()
+  await store.set('wecomctx:TST-109420-abc', { cookies: 'JSESSIONID=wecom', expiresAt: Date.now() + 900_000 })
   t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
     const target = String(url)
     if (target.includes('client_name=mc-wx')) {
@@ -514,6 +515,7 @@ test('GET /api/auth/wecom/callback：拿到 ticket 后登录并跳回前端', as
   assert.equal(session.kind, 'ucloud')
   assert.equal(session.accessToken, 'wecom-token')
   assert.equal(session.realName, '李四')
+  assert.equal(await store.get('wecomctx:TST-109420-abc'), undefined, '一次性上下文用后即删')
 })
 
 test('GET /api/auth/wecom/callback：code 或 state 缺失时跳回前端报错', async () => {
@@ -528,7 +530,8 @@ test('GET /api/auth/wecom/callback：code 或 state 缺失时跳回前端报错'
 })
 
 test('GET /api/auth/wecom/callback：CAS 没给 ticket 时跳回前端报错', async (t) => {
-  const { app } = makeApp()
+  const { app, store } = makeApp()
+  await store.set('wecomctx:S', { cookies: '', expiresAt: Date.now() + 900_000 })
   t.mock.method(globalThis, 'fetch', async () =>
     new Response('<html>出错了</html>', { status: 200 }),
   )
@@ -546,7 +549,8 @@ test('GET /api/auth/wecom/callback：CAS 没给 ticket 时跳回前端报错', a
 })
 
 test('GET /api/auth/wecom/callback：CAS 连不上时跳回前端报错', async (t) => {
-  const { app } = makeApp()
+  const { app, store } = makeApp()
+  await store.set('wecomctx:S', { cookies: '', expiresAt: Date.now() + 900_000 })
   t.mock.method(globalThis, 'fetch', async () => {
     throw new Error('network down')
   })
@@ -576,7 +580,8 @@ test('GET /api/auth/wecom/start：CAS 连不上时返回可读错误', async (t)
 })
 
 test('wecom/callback：配了 FRONTEND_URL 时跳回它，不依赖 Referer', async (t) => {
-  const { app } = makeApp({ frontendUrl: 'https://example.github.io/BUPT-week/', publicBackendOrigin: 'https://backend.example' })
+  const { app, store } = makeApp({ frontendUrl: 'https://example.github.io/BUPT-week/', publicBackendOrigin: 'https://backend.example' })
+  await store.set('wecomctx:S', { cookies: '', expiresAt: Date.now() + 900_000 })
   t.mock.method(globalThis, 'fetch', async (url) => {
     if (String(url).includes('client_name=mc-wx')) {
       return new Response(null, {
@@ -606,7 +611,8 @@ test('wecom/callback：配了 FRONTEND_URL 时跳回它，不依赖 Referer', as
 })
 
 test('wecom/callback：什么线索都没有时给出明确提示，而不是拼个 404', async (t) => {
-  const { app } = makeApp()
+  const { app, store } = makeApp()
+  await store.set('wecomctx:S', { cookies: '', expiresAt: Date.now() + 900_000 })
   t.mock.method(globalThis, 'fetch', async (url) => {
     if (String(url).includes('client_name=mc-wx')) {
       return new Response(null, {
@@ -636,7 +642,8 @@ test('wecom/callback：什么线索都没有时给出明确提示，而不是拼
 })
 
 test('wecom/callback：Referer 是 app.bupt 时不能拿它当前端地址', async (t) => {
-  const { app } = makeApp()
+  const { app, store } = makeApp()
+  await store.set('wecomctx:S', { cookies: '', expiresAt: Date.now() + 900_000 })
   t.mock.method(globalThis, 'fetch', async (url) => {
     if (String(url).includes('client_name=mc-wx')) {
       return new Response(null, {
@@ -755,8 +762,27 @@ test('wecom/callback：state 对不上时拒绝，且不创建任何会话', asy
   assert.equal(store.size, 0, '绝不能创建会话')
 })
 
+test('P0：wecom/callback 缺少服务端一次性上下文时不请求 CAS，直接拒绝', async (t) => {
+  const { app, store } = makeApp({ frontendUrl: 'https://example.github.io' })
+  let upstreamCalled = false
+  t.mock.method(globalThis, 'fetch', async () => {
+    upstreamCalled = true
+    return new Response(null, { status: 302, headers: { Location: 'https://ucloud.bupt.edu.cn?ticket=ST-x' } })
+  })
+
+  const response = await app.request('/api/auth/wecom/callback?code=C&state=S', {
+    headers: { Cookie: 'bupt-week-wecom-state=S' },
+  })
+
+  assert.equal(response.status, 302)
+  assert.match(response.headers.get('location'), /error=wecom-state/)
+  assert.equal(upstreamCalled, false, '没有 start 上下文不得请求 CAS')
+  assert.equal(store.size, 0)
+})
+
 test('wecom/callback：处理完（无论成败）清掉 state cookie，一次性使用', async (t) => {
-  const { app } = makeApp({ frontendUrl: 'https://example.github.io/BUPT-week/' })
+  const { app, store } = makeApp({ frontendUrl: 'https://example.github.io/BUPT-week/' })
+  await store.set('wecomctx:S', { cookies: '', expiresAt: Date.now() + 900_000 })
   t.mock.method(globalThis, 'fetch', async (url) => {
     if (String(url).includes('client_name=mc-wx')) {
       return new Response(null, {

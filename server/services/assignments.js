@@ -570,13 +570,36 @@ async function sendSchoolSubmission({ token, payload, fetchImpl }) {
   if (response.status === 409) {
     return { kind: 'rejected', error: assignmentAlreadySubmittedError() }
   }
+  // 5xx/408/429 不代表学校明确拒绝：可能已落库但响应异常，必须进入 unknown，
+  // 不能释放占位让重试再次 POST。
+  if (response.status === 408 || response.status === 429 || response.status >= 500) {
+    return {
+      kind: 'unknown',
+      error: new ApiError(503, {
+        stage: 'ucloud-assignment-submit',
+        code: 'SUBMIT_RESULT_UNKNOWN',
+        msg: `提交请求响应异常（HTTP ${response.status}），结果未知：学校可能已收到提交，请先到云邮核对记录，不要直接重复提交`,
+      }),
+    }
+  }
   if (!response.ok) {
     return {
       kind: 'rejected',
       error: new ApiError(502, { stage: 'ucloud-assignment-submit', msg: `提交作业失败（HTTP ${response.status}）` }),
     }
   }
-  if (!body || body.success === false || (body.code !== undefined && body.code !== 200)) {
+  // HTTP 200 但响应体不可解析（连接中断、返回 HTML 等）同样无法确认是否已提交。
+  if (!body) {
+    return {
+      kind: 'unknown',
+      error: new ApiError(503, {
+        stage: 'ucloud-assignment-submit',
+        code: 'SUBMIT_RESULT_UNKNOWN',
+        msg: '提交响应无法读取，结果未知：学校可能已收到提交，请先到云邮核对记录，不要直接重复提交',
+      }),
+    }
+  }
+  if (body.success === false || (body.code !== undefined && body.code !== 200)) {
     return {
       kind: 'rejected',
       error: new ApiError(502, {
